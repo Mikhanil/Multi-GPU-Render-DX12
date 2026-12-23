@@ -18,6 +18,9 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <array>
+#include <chrono>
+#include <iosfwd>
+#include <optional>
 #include <string>
 #include <limits>
 #include <vector>
@@ -68,6 +71,9 @@ protected:
     void SortGO();
     void CreateGO();
     void CalculateFrameStats() override;
+    void PreparePerformanceStage();
+    void RecordPerformanceFrame(bool presented);
+    void UpdatePerformanceTitle(std::chrono::seconds::rep elapsedSeconds);
     void LogWriting();
     std::wstring PerformanceResultPath() const;
     void WritePerformanceTestResults();
@@ -132,20 +138,27 @@ protected:
     static constexpr int PerfSsaaCount = 6;
     static constexpr int PerfCaseCount = PerfSsaaCount * PerfRenderPathCount;
     int perfCurrentStage = 0; // SSAA 1..6 -> scenario -> render path
-    double perfStageStartTime = -1.0;
     bool perfStageInitialized = false;
+    using PerfClock = std::chrono::steady_clock;
+    std::optional<PerfClock::time_point> perfWarmupStart;
+    std::optional<PerfClock::time_point> perfMeasurementStart;
+    PerfClock::time_point perfSampleStart;
+    uint64_t perfSampleFrames = 0;
     std::wstring perfResultPath;
 
     struct PerfAggregate
     {
         int samples = 0;
-        double fpsSum = 0.0;
+        uint64_t presentedFrames = 0;
+        double measurementSeconds = 0.0;
         double primeRenderSum = 0.0;
         double secondRenderSum = 0.0;
         double primeComputeSum = 0.0;
         double secondComputeSum = 0.0;
         double minFps = std::numeric_limits<double>::max();
         double maxFps = std::numeric_limits<double>::lowest();
+
+        void WriteCsv(std::wostream& file) const;
     };
     std::array<PerfAggregate, PerfCaseCount> perfAggregates{};
     struct PerfScenario

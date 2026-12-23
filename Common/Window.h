@@ -42,7 +42,7 @@ namespace Common
 
         UINT GetCurrentBackBufferIndex() const;
 
-        UINT Present();
+        UINT Present(HRESULT* result = nullptr);
         void Initialize();
         void SetPresentationDevice(const std::shared_ptr<GDevice>& presentationDevice);
 

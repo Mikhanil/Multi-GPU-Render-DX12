@@ -47,6 +47,10 @@ namespace
     using Microsoft::WRL::ComPtr;
     using GrassRenderPath = CrossAdapterGrassEmitter::RenderPath;
 
+    constexpr wchar_t kPerformanceStatsCsvHeader[] =
+        L"samples;avg_fps;min_fps;max_fps;avg_prime_render_ticks;avg_second_render_ticks;"
+        L"avg_prime_compute_ticks;avg_second_compute_ticks;presented_frames;measurement_seconds\n";
+
     constexpr std::array<GrassRenderPath, static_cast<size_t>(GrassRenderPath::Count)>
         kPerformanceRenderPaths =
     {
@@ -352,7 +356,6 @@ void HybridGrassApp::EnablePerformanceTestMode(int warmupSeconds, int sampleSeco
     perfWarmupSeconds = std::max(1, warmupSeconds);
     perfSampleSeconds = std::max(3, sampleSeconds);
     perfCurrentStage = 0;
-    perfStageStartTime = -1.0;
     perfStageInitialized = false;
     perfAggregates = {};
     perfScenarios.clear();
@@ -368,7 +371,6 @@ void HybridGrassApp::EnablePerformanceSweepMode(int warmupSeconds, int sampleSec
     perfWarmupSeconds = std::max(1, warmupSeconds);
     perfSampleSeconds = std::max(3, sampleSeconds);
     perfCurrentStage = 0;
-    perfStageStartTime = -1.0;
     perfStageInitialized = false;
     perfAggregates = {};
     perfResultPath.clear();
@@ -892,7 +894,10 @@ void HybridGrassApp::Draw(const GameTimer& gt)
 
     }
 
-    currentFrameResourceIndex = MainWindow->Present();
+    HRESULT presentResult;
+    currentFrameResourceIndex = MainWindow->Present(&presentResult);
+    if (performanceTestMode)
+        RecordPerformanceFrame(presentResult == S_OK);
 }
 
 bool HybridGrassApp::Initialize()
@@ -1587,154 +1592,141 @@ void HybridGrassApp::ApplyGrassRenderPath(const GrassRenderPath requestedPath)
     }
 }
 
+void HybridGrassApp::PreparePerformanceStage()
+{
+    Flush();
+    cameraOrbitTransform->SetLocalMatrix(cameraOrbitStartMatrix);
+    mLightRotationAngle = 0.0f;
+    MainWindow->SetVSync(false);
+
+    const int stagesPerSsaa = static_cast<int>(perfScenarios.size()) * PerfRenderPathCount;
+    if (performanceSweepMode)
+    {
+        const PerfScenario& scenario = perfScenarios[(perfCurrentStage % stagesPerSsaa) / PerfRenderPathCount];
+        grassBladeCount = std::max(1, scenario.grassCount);
+        pendingGrassBladeCount = grassBladeCount;
+        grassLod0Distance = std::clamp(scenario.lod0Distance, 25.0f, grassCullMaxDistance);
+        grassLod1Distance = std::clamp(scenario.lod1Distance, grassLod0Distance, grassCullMaxDistance);
+        grassLod0BladeCount = std::clamp(scenario.lod0BladeCount, 1, 4);
+        grassLod1BladeCount = std::clamp(scenario.lod1BladeCount, 1, 4);
+        grassFieldInfluenceScale = std::max(0.0f, scenario.fieldInfluenceScale);
+    }
+
+    const UINT ssaaMultiplier = 1 + perfCurrentStage / (performanceSweepMode ? stagesPerSsaa : PerfRenderPathCount);
+    antiAliasingPrimePath->SetMultiplier(ssaaMultiplier, MainWindow->GetClientWidth(), MainWindow->GetClientHeight());
+
+    const GrassRenderPath requestedPath = kPerformanceRenderPaths[perfCurrentStage % PerfRenderPathCount];
+    ApplyGrassRenderPath(requestedPath);
+    if (grassRenderPath != requestedPath)
+    {
+        logQueue.Push(L"\nPerformance test stopped: requested render path is unavailable.");
+        IsStop = true;
+        return;
+    }
+
+    perfWarmupStart.reset();
+    perfMeasurementStart.reset();
+    perfSampleFrames = 0;
+    perfStageInitialized = true;
+    UpdatePerformanceTitle(0);
+}
+
+void HybridGrassApp::RecordPerformanceFrame(bool presented)
+{
+    const auto now = PerfClock::now();
+    if (!perfWarmupStart)
+    {
+        if (presented)
+        {
+            // The first frame creates mode-specific resources, including work submitted to the GPU.
+            Flush();
+            perfWarmupStart = PerfClock::now();
+        }
+        return;
+    }
+
+    if (!perfMeasurementStart)
+    {
+        if (now - *perfWarmupStart >= std::chrono::seconds(perfWarmupSeconds))
+        {
+            // Start at a frame boundary so the measurement includes the full cost of its first frame.
+            perfMeasurementStart = now;
+            perfSampleStart = now;
+            UpdatePerformanceTitle(perfWarmupSeconds);
+        }
+        return;
+    }
+
+    const int stagesPerSsaa = static_cast<int>(perfScenarios.size()) * PerfRenderPathCount;
+    const int caseIndex = performanceSweepMode
+        ? (perfCurrentStage / stagesPerSsaa) * PerfRenderPathCount + perfCurrentStage % PerfRenderPathCount
+        : perfCurrentStage;
+    PerfAggregate& stats = performanceSweepMode
+        ? perfScenarioAggregates[(perfCurrentStage % stagesPerSsaa) / PerfRenderPathCount][caseIndex]
+        : perfAggregates[caseIndex];
+    if (presented)
+    {
+        ++stats.presentedFrames;
+        ++perfSampleFrames;
+    }
+
+    // Keep min/max and GPU timing samples on intervals of at least one actual second.
+    const double sampleSeconds = std::chrono::duration<double>(now - perfSampleStart).count();
+    if (sampleSeconds >= 1.0)
+    {
+        const double fps = static_cast<double>(perfSampleFrames) / sampleSeconds;
+        ++stats.samples;
+        stats.primeRenderSum += static_cast<double>(primeGPURenderingTime);
+        stats.secondRenderSum += static_cast<double>(secondGPURenderingTime);
+        stats.primeComputeSum += static_cast<double>(primeGPUComputingTime);
+        stats.secondComputeSum += static_cast<double>(secondGPUComputingTime);
+        stats.minFps = std::min(stats.minFps, fps);
+        stats.maxFps = std::max(stats.maxFps, fps);
+        perfSampleStart = now;
+        perfSampleFrames = 0;
+        UpdatePerformanceTitle(std::chrono::duration_cast<std::chrono::seconds>(now - *perfWarmupStart).count());
+    }
+
+    const auto measuredTime = now - *perfMeasurementStart;
+    if (measuredTime < std::chrono::seconds(perfSampleSeconds))
+        return;
+
+    stats.measurementSeconds = std::chrono::duration<double>(measuredTime).count();
+    ++perfCurrentStage;
+    perfStageInitialized = false;
+    if (performanceSweepMode && perfCurrentStage % stagesPerSsaa == 0)
+    {
+        Flush();
+        WritePerformanceSweepResult(perfCurrentStage / stagesPerSsaa - 1);
+    }
+
+    const int stageCount = performanceSweepMode ? stagesPerSsaa * PerfSsaaCount : PerfCaseCount;
+    if (perfCurrentStage >= stageCount)
+    {
+        if (!performanceSweepMode)
+            WritePerformanceTestResults();
+        IsStop = true;
+    }
+}
+
+void HybridGrassApp::UpdatePerformanceTitle(std::chrono::seconds::rep elapsedSeconds)
+{
+    const int stagesPerSsaa = static_cast<int>(perfScenarios.size()) * PerfRenderPathCount;
+    const int ssaaIndex = perfCurrentStage / (performanceSweepMode ? stagesPerSsaa : PerfRenderPathCount);
+    std::wstring title = L"Perf test: ";
+    title += PerformanceRenderPathTitle(kPerformanceRenderPaths[perfCurrentStage % PerfRenderPathCount]);
+    title += L" | SSAA X" + std::to_wstring(1 + ssaaIndex);
+    if (performanceSweepMode)
+        title += L" | " + perfScenarios[(perfCurrentStage % stagesPerSsaa) / PerfRenderPathCount].name;
+    title += L" (" + std::to_wstring(elapsedSeconds) + L"s)";
+    MainWindow->SetWindowTitle(title);
+}
+
 void HybridGrassApp::CalculateFrameStats()
 {
 #if defined(DEBUG) || defined(_DEBUG)
     D3DApp::CalculateFrameStats();
 #else
-    if (performanceTestMode)
-    {
-        if (!perfStageInitialized)
-        {
-            Flush();
-            cameraOrbitTransform->SetLocalMatrix(cameraOrbitStartMatrix);
-            mLightRotationAngle = 0.0f;
-            // Disable VSync for benchmark mode to avoid refresh-rate capping.
-            MainWindow->SetVSync(false);
-            const int modeIndex = perfCurrentStage % PerfRenderPathCount;
-            const int stagesPerSsaa = static_cast<int>(perfScenarios.size()) * PerfRenderPathCount;
-            const int scenarioIndex = performanceSweepMode
-                                          ? (perfCurrentStage % stagesPerSsaa) / PerfRenderPathCount
-                                          : 0;
-
-            if (performanceSweepMode && scenarioIndex >= 0 && scenarioIndex < static_cast<int>(perfScenarios.size()))
-            {
-                const PerfScenario& s = perfScenarios[scenarioIndex];
-                grassBladeCount = std::max(1, s.grassCount);
-                pendingGrassBladeCount = grassBladeCount;
-                grassLod0Distance = std::clamp(s.lod0Distance, 25.0f, grassCullMaxDistance);
-                grassLod1Distance = std::clamp(std::max(s.lod1Distance, grassLod0Distance), grassLod0Distance, grassCullMaxDistance);
-                grassLod0BladeCount = std::clamp(s.lod0BladeCount, 1, 4);
-                grassLod1BladeCount = std::clamp(s.lod1BladeCount, 1, 4);
-                grassFieldInfluenceScale = std::max(0.0f, s.fieldInfluenceScale);
-            }
-
-            const UINT ssaaMultiplier = 1 + (performanceSweepMode
-                                                   ? perfCurrentStage / stagesPerSsaa
-                                                   : (perfCurrentStage % PerfCaseCount) / PerfRenderPathCount);
-            antiAliasingPrimePath->SetMultiplier(
-                ssaaMultiplier, MainWindow->GetClientWidth(), MainWindow->GetClientHeight());
-
-            const GrassRenderPath requestedPath = kPerformanceRenderPaths[modeIndex];
-            ApplyGrassRenderPath(requestedPath);
-            if (grassRenderPath != requestedPath)
-            {
-                logQueue.Push(L"\nPerformance test stopped: requested render path is unavailable.");
-                IsStop = true;
-                return;
-            }
-            perfStageStartTime = timer.TotalTime();
-            perfStageInitialized = true;
-        }
-
-        frameCount++;
-        if ((timer.TotalTime() - timeElapsed) < 1.0f)
-        {
-            return;
-        }
-
-        const double fps = static_cast<double>(frameCount);
-        frameCount = 0;
-        timeElapsed += 1.0f;
-
-        const double stageElapsed = timer.TotalTime() - perfStageStartTime;
-        const double warmupEnd = static_cast<double>(perfWarmupSeconds);
-        const double stageEnd = warmupEnd + static_cast<double>(perfSampleSeconds);
-        if (stageElapsed >= warmupEnd && stageElapsed < stageEnd)
-        {
-            PerfAggregate* aggregate = nullptr;
-            if (performanceSweepMode)
-            {
-                const int stagesPerSsaa = static_cast<int>(perfScenarios.size()) * PerfRenderPathCount;
-                const int scenarioIndex = (perfCurrentStage % stagesPerSsaa) / PerfRenderPathCount;
-                const int ssaaIndex = perfCurrentStage / stagesPerSsaa;
-                const int caseIndex = ssaaIndex * PerfRenderPathCount +
-                    perfCurrentStage % PerfRenderPathCount;
-                if (scenarioIndex >= 0 && scenarioIndex < static_cast<int>(perfScenarioAggregates.size()))
-                {
-                    aggregate = &perfScenarioAggregates[scenarioIndex][caseIndex];
-                }
-            }
-            else
-            {
-                aggregate = &perfAggregates[perfCurrentStage];
-            }
-
-            if (!aggregate)
-            {
-                return;
-            }
-
-            PerfAggregate& a = *aggregate;
-            a.samples++;
-            a.fpsSum += fps;
-            a.primeRenderSum += static_cast<double>(primeGPURenderingTime);
-            a.secondRenderSum += static_cast<double>(secondGPURenderingTime);
-            a.primeComputeSum += static_cast<double>(primeGPUComputingTime);
-            a.secondComputeSum += static_cast<double>(secondGPUComputingTime);
-            a.minFps = std::min(a.minFps, fps);
-            a.maxFps = std::max(a.maxFps, fps);
-        }
-
-        if (stageElapsed >= stageEnd)
-        {
-            perfCurrentStage++;
-            perfStageInitialized = false;
-            const int stageCount = performanceSweepMode
-                                       ? static_cast<int>(perfScenarios.size() * PerfCaseCount)
-                                       : PerfCaseCount;
-            if (performanceSweepMode)
-            {
-                const int stagesPerSsaa = static_cast<int>(perfScenarios.size()) * PerfRenderPathCount;
-                if (perfCurrentStage % stagesPerSsaa == 0)
-                {
-                    const int completedSsaaIndex = perfCurrentStage / stagesPerSsaa - 1;
-                    Flush();
-                    WritePerformanceSweepResult(completedSsaaIndex);
-                }
-            }
-            if (perfCurrentStage >= stageCount)
-            {
-                if (!performanceSweepMode)
-                {
-                    WritePerformanceTestResults();
-                }
-                IsStop = true;
-                return;
-            }
-        }
-
-        const int modeIndex = perfCurrentStage % PerfRenderPathCount;
-        std::wstring title = L"Perf test: ";
-        title += PerformanceRenderPathTitle(kPerformanceRenderPaths[modeIndex]);
-        const int stagesPerSsaa = static_cast<int>(perfScenarios.size()) * PerfRenderPathCount;
-        const int ssaaIndex = performanceSweepMode
-                                  ? perfCurrentStage / stagesPerSsaa
-                                  : (perfCurrentStage % PerfCaseCount) / PerfRenderPathCount;
-        title += L" | SSAA X" + std::to_wstring(1 + ssaaIndex);
-        if (performanceSweepMode)
-        {
-            const int scenarioIndex = (perfCurrentStage % stagesPerSsaa) / PerfRenderPathCount;
-            if (scenarioIndex >= 0 && scenarioIndex < static_cast<int>(perfScenarios.size()))
-            {
-                title += L" | " + perfScenarios[scenarioIndex].name;
-            }
-        }
-        title += L" (" + std::to_wstring(static_cast<int>(stageElapsed)) + L"s)";
-        MainWindow->SetWindowTitle(title);
-        return;
-    }
-
     static float minFps = std::numeric_limits<float>::max();
     static float minMspf = std::numeric_limits<float>::max();
     static float maxFps = std::numeric_limits<float>::min();
@@ -1875,6 +1867,17 @@ std::wstring HybridGrassApp::PerformanceResultPath() const
     return (std::filesystem::current_path() / name).wstring();
 }
 
+void HybridGrassApp::PerfAggregate::WriteCsv(std::wostream& file) const
+{
+    const double avgFps = measurementSeconds > 0.0 ? static_cast<double>(presentedFrames) / measurementSeconds : 0.0;
+    const double sampleCount = std::max(1, samples);
+    file << samples << L";" << std::fixed << std::setprecision(2)
+         << avgFps << L";" << (samples > 0 ? minFps : 0.0) << L";" << (samples > 0 ? maxFps : 0.0) << L";"
+         << primeRenderSum / sampleCount << L";" << secondRenderSum / sampleCount << L";"
+         << primeComputeSum / sampleCount << L";" << secondComputeSum / sampleCount << L";"
+         << presentedFrames << L";" << std::setprecision(6) << measurementSeconds << L"\n";
+}
+
 void HybridGrassApp::WritePerformanceTestResults()
 {
     const auto path = PerformanceResultPath();
@@ -1889,28 +1892,12 @@ void HybridGrassApp::WritePerformanceTestResults()
     // Keep numeric formatting locale-independent for stable spreadsheet import.
     file.imbue(std::locale::classic());
     // Use semicolon delimiter to avoid conflicts on locales using comma decimals.
-    file << L"mode;ssaa_multiplier;samples;avg_fps;min_fps;max_fps;avg_prime_render_ticks;avg_second_render_ticks;avg_prime_compute_ticks;avg_second_compute_ticks\n";
-    auto writeRow = [&](const wchar_t* mode, const int ssaaMultiplier, const PerfAggregate& a)
-    {
-        assert(a.samples > 0); // Every SSAA/render-path case must reach the sampling phase.
-        const double n = std::max(1, a.samples);
-        const double avgFps = a.fpsSum / n;
-        const double avgPrimeRender = a.primeRenderSum / n;
-        const double avgSecondRender = a.secondRenderSum / n;
-        const double avgPrimeCompute = a.primeComputeSum / n;
-        const double avgSecondCompute = a.secondComputeSum / n;
-        const double minFps = a.samples > 0 ? a.minFps : 0.0;
-        const double maxFps = a.samples > 0 ? a.maxFps : 0.0;
-        file << mode << L";" << ssaaMultiplier << L";" << a.samples << L";"
-             << std::fixed << std::setprecision(2)
-             << avgFps << L";" << minFps << L";" << maxFps << L";"
-             << avgPrimeRender << L";" << avgSecondRender << L";"
-             << avgPrimeCompute << L";" << avgSecondCompute << L"\n";
-    };
+    file << L"mode;ssaa_multiplier;" << kPerformanceStatsCsvHeader;
     for (int caseIndex = 0; caseIndex < PerfCaseCount; ++caseIndex)
     {
-        writeRow(PerformanceRenderPathCsvName(kPerformanceRenderPaths[caseIndex % PerfRenderPathCount]),
-                 1 + caseIndex / PerfRenderPathCount, perfAggregates[caseIndex]);
+        file << PerformanceRenderPathCsvName(kPerformanceRenderPaths[caseIndex % PerfRenderPathCount]) << L";"
+             << 1 + caseIndex / PerfRenderPathCount << L";";
+        perfAggregates[caseIndex].WriteCsv(file);
     }
     file.close();
     logQueue.Push(L"\nPerformance test saved: " + perfResultPath);
@@ -1934,7 +1921,8 @@ void HybridGrassApp::WritePerformanceSweepResult(const int ssaaIndex)
     }
 
     file.imbue(std::locale::classic());
-    file << L"scenario;mode;ssaa_multiplier;grass_count;lod0_distance;lod1_distance;lod0_blades;lod1_blades;field_influence_scale;samples;avg_fps;min_fps;max_fps;avg_prime_render_ticks;avg_second_render_ticks;avg_prime_compute_ticks;avg_second_compute_ticks\n";
+    file << L"scenario;mode;ssaa_multiplier;grass_count;lod0_distance;lod1_distance;lod0_blades;lod1_blades;"
+         << L"field_influence_scale;" << kPerformanceStatsCsvHeader;
 
     for (size_t i = 0; i < perfScenarios.size(); ++i)
     {
@@ -1942,27 +1930,13 @@ void HybridGrassApp::WritePerformanceSweepResult(const int ssaaIndex)
         for (int modeIndex = 0; modeIndex < PerfRenderPathCount; ++modeIndex)
         {
             const int caseIndex = ssaaIndex * PerfRenderPathCount + modeIndex;
-            const PerfAggregate& a = perfScenarioAggregates[i][caseIndex];
-            assert(a.samples > 0);
-            const double n = std::max(1, a.samples);
-            const double avgFps = a.fpsSum / n;
-            const double avgPrimeRender = a.primeRenderSum / n;
-            const double avgSecondRender = a.secondRenderSum / n;
-            const double avgPrimeCompute = a.primeComputeSum / n;
-            const double avgSecondCompute = a.secondComputeSum / n;
-            const double minFps = a.samples > 0 ? a.minFps : 0.0;
-            const double maxFps = a.samples > 0 ? a.maxFps : 0.0;
-
             file << s.name << L";" << PerformanceRenderPathCsvName(kPerformanceRenderPaths[modeIndex]) << L";"
                  << ssaaMultiplier << L";"
                  << s.grassCount << L";" << std::fixed << std::setprecision(1)
                  << s.lod0Distance << L";" << s.lod1Distance << L";"
                  << s.lod0BladeCount << L";" << s.lod1BladeCount << L";"
-                 << std::setprecision(2) << s.fieldInfluenceScale << L";"
-                 << a.samples << L";"
-                 << avgFps << L";" << minFps << L";" << maxFps << L";"
-                 << avgPrimeRender << L";" << avgSecondRender << L";"
-                 << avgPrimeCompute << L";" << avgSecondCompute << L"\n";
+                 << std::setprecision(2) << s.fieldInfluenceScale << L";";
+            perfScenarioAggregates[i][caseIndex].WriteCsv(file);
         }
     }
 
@@ -2031,17 +2005,19 @@ int HybridGrassApp::Run()
             }
 
             timer.Tick();
-
-            //if (!isAppPaused)
+            if (performanceTestMode)
+            {
+                if (!perfStageInitialized)
+                    PreparePerformanceStage();
+                if (IsStop)
+                    continue;
+            }
+            else
             {
                 CalculateFrameStats();
-                Update(timer);
-                Draw(timer);
             }
-            //else
-            {
-                //Sleep(100);
-            }
+            Update(timer);
+            Draw(timer);
 
             primeDevice->ResetAllocators(frameCount);
             secondDevice->ResetAllocators(frameCount);
