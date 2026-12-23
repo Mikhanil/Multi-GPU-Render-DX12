@@ -815,9 +815,11 @@ void HybridGrassApp::Draw(const GameTimer& gt)
 
     // Secondary work is submitted only when its own previous batch is done.
     // The primary GPU never waits for it and keeps drawing its local copy.
-    if (!useCrossGpuPath || sharedComputeFenceValue == 0 || computeQueue->IsFinish(sharedComputeFenceValue))
+    const bool sharedGrassReady = useCrossGpuPath && sharedComputeFenceValue != 0 &&
+        computeQueue->IsFinish(sharedComputeFenceValue);
+    if (!useCrossGpuPath || sharedComputeFenceValue == 0 || sharedGrassReady)
     {
-        if (useCrossGpuPath && sharedComputeFenceValue != 0)
+        if (sharedGrassReady)
         {
             for (auto* emitter : crossGrassEmitters)
                 emitter->MarkSharedOutputReady();
@@ -896,7 +898,8 @@ void HybridGrassApp::Draw(const GameTimer& gt)
 
     HRESULT presentResult;
     currentFrameResourceIndex = MainWindow->Present(&presentResult);
-    if (performanceTestMode)
+    // The first cross-adapter frame can present before the new grass geometry is ready.
+    if (performanceTestMode && (perfWarmupStart || !useCrossGpuPath || sharedGrassReady))
         RecordPerformanceFrame(presentResult == S_OK);
 }
 
@@ -1627,6 +1630,8 @@ void HybridGrassApp::PreparePerformanceStage()
     perfWarmupStart.reset();
     perfMeasurementStart.reset();
     perfSampleFrames = 0;
+    // Require a shared result from this stage, even when the grass buffers are reused.
+    sharedComputeFenceValue = 0;
     perfStageInitialized = true;
     UpdatePerformanceTitle(0);
 }
@@ -1638,7 +1643,7 @@ void HybridGrassApp::RecordPerformanceFrame(bool presented)
     {
         if (presented)
         {
-            // The first frame creates mode-specific resources, including work submitted to the GPU.
+            // Finish GPU work from the first usable frame before starting the warmup clock.
             Flush();
             perfWarmupStart = PerfClock::now();
         }
@@ -1647,7 +1652,7 @@ void HybridGrassApp::RecordPerformanceFrame(bool presented)
 
     if (!perfMeasurementStart)
     {
-        if (now - *perfWarmupStart >= std::chrono::seconds(perfWarmupSeconds))
+        if (presented && now - *perfWarmupStart >= std::chrono::seconds(perfWarmupSeconds))
         {
             // Start at a frame boundary so the measurement includes the full cost of its first frame.
             perfMeasurementStart = now;
