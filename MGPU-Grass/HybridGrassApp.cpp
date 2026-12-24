@@ -51,7 +51,7 @@ namespace
         L"samples;avg_fps;min_fps;max_fps;avg_prime_render_ticks;avg_second_render_ticks;"
         L"avg_prime_compute_ticks;avg_second_compute_ticks;presented_frames;measurement_seconds\n";
 
-    constexpr std::array<GrassRenderPath, static_cast<size_t>(GrassRenderPath::Count)>
+    constexpr std::array<GrassRenderPath, 3>
         kPerformanceRenderPaths =
     {
         GrassRenderPath::SingleGeometry,
@@ -347,6 +347,8 @@ HybridGrassApp::~HybridGrassApp()
 {
     Flush();
     ShutdownImGui();
+    if (transferBenchmark && MainWindow)
+        ::DestroyWindow(MainWindow->GetWindowHandle());
 }
 
 void HybridGrassApp::EnablePerformanceTestMode(int warmupSeconds, int sampleSeconds)
@@ -389,7 +391,7 @@ void HybridGrassApp::EnablePerformanceSweepMode(int warmupSeconds, int sampleSec
 
 void HybridGrassApp::Update(const GameTimer& gt)
 {
-    if (imguiInitialized)
+    if (imguiInitialized && !transferBenchmark)
     {
         ImGui_ImplDX12_NewFrame();
         ImGui_ImplWin32_NewFrame();
@@ -437,7 +439,7 @@ void HybridGrassApp::Update(const GameTimer& gt)
     const bool imguiBlocksSceneInput =
         imguiInitialized && ImGui::GetIO().WantCaptureMouse;
 
-    if (!isAppPaused && camera != nullptr && MainWindow != nullptr && GetMouse()->IsLeftDown() &&
+    if (!transferBenchmark && !isAppPaused && camera != nullptr && MainWindow != nullptr && GetMouse()->IsLeftDown() &&
         !imguiBlocksSceneInput)
     {
         Vector3 cursorHit{};
@@ -480,7 +482,10 @@ void HybridGrassApp::Update(const GameTimer& gt)
 
     for (auto* emitter : crossGrassEmitters)
     {
-        emitter->AdvanceTime(static_cast<float>(gt.DeltaTime()));
+        if (transferBenchmark)
+            emitter->SetTime(transferStep * TransferDeltaTime);
+        else
+            emitter->AdvanceTime(static_cast<float>(gt.DeltaTime()));
         emitter->SetLodBladeCounts(static_cast<uint32_t>(std::max(1, grassLod0BladeCount)),
                                    static_cast<uint32_t>(std::max(1, grassLod1BladeCount)));
         emitter->SetWindIntensity(std::max(0.0f, grassWindIntensity));
@@ -537,23 +542,26 @@ void HybridGrassApp::Update(const GameTimer& gt)
             grassLod0DebugGradAxis == 1 ? 1.0f : 0.0f);
     }
 
-    const UINT olderIndex = currentFrameResourceIndex - 1 > globalCountFrameResources
-                                ? 0
-                                : static_cast<UINT>(currentFrameResourceIndex);
-    primeGPURenderingTime = primeDevice->GetCommandQueue()->GetTimestamp(olderIndex);
-    secondGPURenderingTime = secondDevice->GetCommandQueue()->GetTimestamp(olderIndex);
+    if (!transferBenchmark)
+    {
+        const UINT olderIndex = currentFrameResourceIndex - 1 > globalCountFrameResources
+                                    ? 0
+                                    : static_cast<UINT>(currentFrameResourceIndex);
+        primeGPURenderingTime = primeDevice->GetCommandQueue()->GetTimestamp(olderIndex);
+        secondGPURenderingTime = secondDevice->GetCommandQueue()->GetTimestamp(olderIndex);
 
-    if (UsesCrossAdapter())
-    {
-        primeGPUComputingTime = 0;
-        secondGPUComputingTime =
-            secondDevice->GetCommandQueue(GQueueType::Compute)->GetTimestamp(olderIndex);
-    }
-    else
-    {
-        primeGPUComputingTime =
-            primeDevice->GetCommandQueue(GQueueType::Compute)->GetTimestamp(olderIndex);
-        secondGPUComputingTime = 0;
+        if (UsesCrossAdapter())
+        {
+            primeGPUComputingTime = 0;
+            secondGPUComputingTime =
+                secondDevice->GetCommandQueue(GQueueType::Compute)->GetTimestamp(olderIndex);
+        }
+        else
+        {
+            primeGPUComputingTime =
+                primeDevice->GetCommandQueue(GQueueType::Compute)->GetTimestamp(olderIndex);
+            secondGPUComputingTime = 0;
+        }
     }
 
     const auto commandQueue = primeDevice->GetCommandQueue(GQueueType::Graphics);
@@ -566,7 +574,15 @@ void HybridGrassApp::Update(const GameTimer& gt)
         commandQueue->WaitForFenceValue(currentFrameResource->PrimeRenderFenceValue);
     }
 
-    mLightRotationAngle += 0.1f * gt.DeltaTime();
+    if (transferBenchmark)
+    {
+        const float time = transferStep * TransferDeltaTime;
+        mLightRotationAngle = 0.1f * time;
+        cameraOrbitTransform->SetLocalMatrix(
+            Matrix::CreateRotationX(DirectX::XMConvertToRadians(10.0f * time)) * cameraOrbitStartMatrix);
+    }
+    else
+        mLightRotationAngle += 0.1f * gt.DeltaTime();
 
     const Matrix R = Matrix::CreateRotationY(mLightRotationAngle);
     for (int i = 0; i < 3; ++i)
@@ -784,17 +800,8 @@ void HybridGrassApp::PopulateDrawFullQuadTexture(const std::shared_ptr<GCommandL
 }
 
 
-void HybridGrassApp::Draw(const GameTimer& gt)
+bool HybridGrassApp::SubmitGrassCompute(bool useCrossGpuPath, UINT timestampHeapIndex)
 {
-    if (isResizing) return;
-
-    const UINT timestampHeapIndex = 2 * currentFrameResourceIndex;
-
-    const bool crossFencesReady = secondRenderFence && secondComputeFence && primeRenderFence &&
-                                  primeComputeFence;
-    // Use second GPU + cross-adapter fences only when enabled and fences exist; otherwise same-GPU queue waits.
-    const bool useCrossGpuPath = UsesCrossAdapter() && crossFencesReady;
-
     std::shared_ptr<GCommandQueue> computeQueue;
 
     if (useCrossGpuPath)
@@ -860,17 +867,39 @@ void HybridGrassApp::Draw(const GameTimer& gt)
             sharedComputeFenceValue = currentFrameResource->ComputeFenceValue;
         }
     }
+    return sharedGrassReady;
+}
 
+void HybridGrassApp::Draw(const GameTimer& gt)
+{
+    if (isResizing) return;
 
+    const UINT timestampHeapIndex = 2 * currentFrameResourceIndex;
+
+    const bool crossFencesReady = secondRenderFence && secondComputeFence && primeRenderFence &&
+                                  primeComputeFence;
+    // Use second GPU + cross-adapter fences only when enabled and fences exist; otherwise same-GPU queue waits.
+    const bool useCrossGpuPath = UsesCrossAdapter() && crossFencesReady;
+
+    auto renderQueue = primeDevice->GetCommandQueue(GQueueType::Graphics);
+    bool sharedGrassReady = false;
+    if (transferBenchmark)
+        SubmitTransferCompute();
+    else
+        sharedGrassReady = SubmitGrassCompute(useCrossGpuPath, timestampHeapIndex);
     {
         const auto cmdList = renderQueue->GetCommandList();
 
 
-        cmdList->EndQuery(timestampHeapIndex);
-
-        if (!useCrossGpuPath)
+        if (transferBenchmark)
         {
-            renderQueue->Wait(computeQueue);
+            TransferQueries::Timestamp(&transferGraphics, *cmdList, CrossAdapterGrassEmitter::RenderBegin);
+        }
+        else
+        {
+            cmdList->EndQuery(timestampHeapIndex);
+            if (!useCrossGpuPath)
+                renderQueue->Wait(primeDevice->GetCommandQueue(GQueueType::Compute));
         }
 
         for (auto* emitter : sceneEmitters)
@@ -885,12 +914,22 @@ void HybridGrassApp::Draw(const GameTimer& gt)
         PopulateDrawFullQuadTexture(cmdList, antiAliasingPrimePath->GetSRV(),
                                     0, *defaultPrimePipelineResources.GetPSO(RenderMode::Quad));
 
-        DrawImGui(cmdList);
+        if (!transferBenchmark)
+            DrawImGui(cmdList);
+        else if (ShouldCaptureTransferImage())
+            CaptureTransferImage(cmdList);
 
         cmdList->TransitionBarrier(MainWindow->GetCurrentBackBuffer(), D3D12_RESOURCE_STATE_PRESENT);
         cmdList->FlushResourceBarriers();
-        cmdList->EndQuery(timestampHeapIndex + 1);
-        cmdList->ResolveQuery(timestampHeapIndex, 2, timestampHeapIndex * sizeof(UINT64));
+        if (transferBenchmark)
+        {
+            TransferQueries::Timestamp(&transferGraphics, *cmdList, CrossAdapterGrassEmitter::RenderEnd);
+        }
+        else
+        {
+            cmdList->EndQuery(timestampHeapIndex + 1);
+            cmdList->ResolveQuery(timestampHeapIndex, 2, timestampHeapIndex * sizeof(UINT64));
+        }
 
         currentFrameResource->PrimeRenderFenceValue = renderQueue->ExecuteCommandList(cmdList);
 
@@ -899,7 +938,9 @@ void HybridGrassApp::Draw(const GameTimer& gt)
     HRESULT presentResult;
     currentFrameResourceIndex = MainWindow->Present(&presentResult);
     // The first cross-adapter frame can present before the new grass geometry is ready.
-    if (performanceTestMode && (perfWarmupStart || !useCrossGpuPath || sharedGrassReady))
+    if (transferBenchmark)
+        RecordTransferFrame(presentResult);
+    else if (performanceTestMode && (perfWarmupStart || !useCrossGpuPath || sharedGrassReady))
         RecordPerformanceFrame(presentResult == S_OK);
 }
 
@@ -937,7 +978,8 @@ bool HybridGrassApp::Initialize()
 
     Flush();
 
-    InitImGui();
+    if (!transferBenchmark)
+        InitImGui();
     // Wind debug preview texture is created on first use (see EnsureWindGradientPreviewTexture).
 
     return true;
@@ -1434,13 +1476,16 @@ void HybridGrassApp::CreateGO()
         }
     }
 
-    auto particle = std::make_unique<GameObject>("Particles");
-    particle->GetTransform()->SetPosition(Vector3::Up);
-    const auto particleEmitter = std::make_shared<ParticleEmitter>(primeDevice, 10000);
-    particle->AddComponent(particleEmitter);
-    typedRenderer[static_cast<int>(RenderMode::Particle)].push_back(particleEmitter);
-    sceneEmitters.push_back(particleEmitter.get());
-    gameObjects.push_back(std::move(particle));
+    if (!transferBenchmark)
+    {
+        auto particle = std::make_unique<GameObject>("Particles");
+        particle->GetTransform()->SetPosition(Vector3::Up);
+        const auto particleEmitter = std::make_shared<ParticleEmitter>(primeDevice, 10000);
+        particle->AddComponent(particleEmitter);
+        typedRenderer[static_cast<int>(RenderMode::Particle)].push_back(particleEmitter);
+        sceneEmitters.push_back(particleEmitter.get());
+        gameObjects.push_back(std::move(particle));
+    }
 
     // Place the grass beside the SSAO particle emitter at the same transform.
     grassFieldScaleXZ = 1.0f;
@@ -1493,7 +1538,8 @@ void HybridGrassApp::CreateGO()
 #if defined(DEBUG) || defined(_DEBUG)
     cameraObject->AddComponent(std::make_shared<CameraController>());
 #else
-    rotater->AddComponent(std::make_shared<Rotater>(10.0f));
+    if (!transferBenchmark)
+        rotater->AddComponent(std::make_shared<Rotater>(10.0f));
 #endif
     gameObjects.push_back(std::move(cameraObject));
     gameObjects.push_back(std::move(rotater));
@@ -1572,7 +1618,8 @@ void HybridGrassApp::CreateGO()
 
 void HybridGrassApp::ApplyGrassRenderPath(const GrassRenderPath requestedPath)
 {
-    if (requestedPath == GrassRenderPath::MultiExpanded && !CrossAdapterFencesCreated)
+    if ((requestedPath == GrassRenderPath::MultiExpanded || requestedPath == GrassRenderPath::MultiWindField) &&
+        !CrossAdapterFencesCreated)
     {
         logQueue.Push(L"\nMulti-GPU Expand unavailable: cross-adapter fences were not created.");
         return;
@@ -1951,15 +1998,16 @@ void HybridGrassApp::WritePerformanceSweepResult(const int ssaaIndex)
 
 void HybridGrassApp::LogWriting()
 {
-    const std::filesystem::path filePath(
-        L"SharedParticle " + primeDevice->GetName() + L"+" + secondDevice->GetName() + L".txt");
+    const std::filesystem::path filePath = transferBenchmark
+        ? std::filesystem::path(transferResultPath).replace_extension(L".txt")
+        : std::filesystem::path(L"SharedParticle " + primeDevice->GetName() + L"+" + secondDevice->GetName() + L".txt");
 
     const auto path = std::filesystem::current_path().wstring() + L"\\" + filePath.wstring();
 
     OutputDebugStringW(path.c_str());
 
     std::wofstream fileSteam;
-    fileSteam.open(path.c_str(), std::ios::out | std::ios::in | std::ios::binary | std::ios::trunc);
+    fileSteam.open(path.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
     if (fileSteam.is_open())
     {
         fileSteam << L"Information" << std::endl << L"Statistic step seconds:" << std::to_wstring(
@@ -2010,7 +2058,15 @@ int HybridGrassApp::Run()
             }
 
             timer.Tick();
-            if (performanceTestMode)
+            if (transferBenchmark)
+            {
+                if (!transferStageReady)
+                    PrepareTransferStage();
+                if (!transferStageReady || IsStop)
+                    continue;
+                transferFrameStart = PerfClock::now();
+            }
+            else if (performanceTestMode)
             {
                 if (!perfStageInitialized)
                     PreparePerformanceStage();
@@ -2039,7 +2095,9 @@ int HybridGrassApp::Run()
         }
     }
 
-    return static_cast<int>(msg.wParam);
+    if (transferBenchmark && !transferTimeline && !transferResultPath.empty())
+        WriteTransferFpsSummary();
+    return transferBenchmarkFailed ? 1 : static_cast<int>(msg.wParam);
 }
 
 void HybridGrassApp::UpdateMaterials()
@@ -2159,8 +2217,8 @@ void HybridGrassApp::UpdateMainPassCB(const GameTimer& gt)
                                              1.0f / mainPassCB.RenderTargetSize.y);
     mainPassCB.NearZ = 1.0f;
     mainPassCB.FarZ = 1000.0f;
-    mainPassCB.TotalTime = gt.TotalTime();
-    mainPassCB.DeltaTime = gt.DeltaTime();
+    mainPassCB.TotalTime = transferBenchmark ? transferStep * TransferDeltaTime : gt.TotalTime();
+    mainPassCB.DeltaTime = transferBenchmark ? TransferDeltaTime : gt.DeltaTime();
     mainPassCB.AmbientLight = Vector4{0.25f, 0.25f, 0.35f, 1.0f};
 
     for (int i = 0; i < MaxLights; ++i)
@@ -2278,8 +2336,10 @@ void HybridGrassApp::OnResize()
 
 void HybridGrassApp::Flush()
 {
-    primeDevice->Flush();
-    secondDevice->Flush();
+    if (primeDevice)
+        primeDevice->Flush();
+    if (secondDevice && secondDevice != primeDevice)
+        secondDevice->Flush();
 }
 
 void HybridGrassApp::InitImGui()

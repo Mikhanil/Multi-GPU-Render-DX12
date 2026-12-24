@@ -168,6 +168,7 @@
     <ClCompile Include="GrassEmitter.cpp" />
     <ClCompile Include="GrassSorter.cpp" />
     <ClCompile Include="HybridGrassApp.cpp" />
+    <ClCompile Include="GrassTransferBenchmark.cpp" />
     <ClCompile Include="Source.cpp" />
   </ItemGroup>
   <ItemGroup>

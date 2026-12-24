@@ -7,6 +7,8 @@
 #include "d3dUtil.h"
 #include <algorithm>
 #include <vector>
+#include <random>
+#include <stdexcept>
 #include "GameObject.h"
 #include "Transform.h"
 
@@ -625,7 +627,8 @@ void CrossAdapterGrassEmitter::EnsureWindFluidGpuInitialized()
         return;
 
     windFluid.Initialize(secondDevice, windFluidGridResolution_);
-    EnsureExpandWindVelocitySrv();
+    if (renderPath_ == RenderPath::MultiExpanded)
+        EnsureExpandWindVelocitySrv();
     if (!windFluid.IsInitialized())
         windFluidInitGiveUp_ = true;
 }
@@ -823,13 +826,155 @@ void CrossAdapterGrassEmitter::DrawNormals(const std::shared_ptr<GCommandList>& 
     DrawPass(cmdList, true);
 }
 
+void CrossAdapterGrassEmitter::ImportExpandedGrass(const std::shared_ptr<GCommandList>& cmdList)
+{
+    const auto copy = [&](const GBuffer& destination, const GCrossAdapterResource& source)
+    {
+        cmdList->CopyResource(destination, source.GetPrimeResource());
+        cmdList->TransitionBarrier(source.GetPrimeResource(), D3D12_RESOURCE_STATE_COMMON);
+    };
+    copy(*primeExpandedVertexBuffer, *crossAdapterExpandedVertexBuffer);
+    copy(*primeVisibleVertexCountBuffer, *crossAdapterVisibleVertexCountBuffer);
+    cmdList->FlushResourceBarriers();
+    expandedGrassImported_ = true;
+}
+
+void CrossAdapterGrassEmitter::BindVelocitySrv(GResource& texture, GDescriptor& descriptors)
+{
+    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+    view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    view.Format = DXGI_FORMAT_R16G16_FLOAT;
+    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    view.Texture2D.MipLevels = 1;
+    texture.CreateShaderResourceView(&view, &descriptors, 1);
+}
+
+void CrossAdapterGrassEmitter::PrepareTransferBenchmark()
+{
+    transferBenchmark_ = true;
+    expandedGrassImported_ = false;
+    drawPrepared_ = false;
+    needRegenerate = true;
+    if (renderPath_ == RenderPath::MultiExpanded)
+        EnsureSharedComputeResourcesInitialized();
+    else
+        EnsureSingleExpandResourcesInitialized();
+
+    // Generate the same input on the CPU for every adapter and every repetition.
+    std::mt19937 random(0);
+    const auto sample = [&random](float minValue, float maxValue)
+    {
+        const float fraction = static_cast<float>(random() >> 8) * (1.0f / 16777216.0f);
+        return minValue + (maxValue - minValue) * fraction;
+    };
+    grassDataCPU.resize(emitterData.GrassCount);
+    const UINT grid = emitterData.GridSize;
+    const float cell = emitterData.WorldSize / static_cast<float>(grid);
+    const float half = emitterData.WorldSize * 0.5f;
+    for (UINT i = 0; i < grassDataCPU.size(); ++i)
+    {
+        auto& root = grassDataCPU[i];
+        root = {};
+        root.Position = i < grid * grid
+            ? Vector3((static_cast<float>(i % grid) + 0.5f) * cell - half + sample(-0.4f * cell, 0.4f * cell),
+                      0, (static_cast<float>(i / grid) + 0.5f) * cell - half + sample(-0.4f * cell, 0.4f * cell))
+            : Vector3(sample(-half, half), 0, sample(-half, half));
+        root.Scale = sample(0.8f, 1.5f);
+        root.Rotation = sample(0, DirectX::XM_2PI);
+        root.WindOffset = sample(0, DirectX::XM_2PI);
+    }
+
+    auto& simulator = renderPath_ == RenderPath::SingleExpanded ? singleWindFluid_ : windFluid;
+    if (renderPath_ == RenderPath::SingleExpanded)
+        EnsureSingleWindFluidGpuInitialized();
+    else
+        EnsureWindFluidGpuInitialized();
+    if (!simulator.IsInitialized())
+        throw std::runtime_error("The wind simulation could not be initialized.");
+    simulator.ResetSimulation();
+
+    if (renderPath_ != RenderPath::MultiWindField)
+        return;
+    if (!importedWindVelocity_)
+    {
+        const auto texture = CD3DX12_RESOURCE_DESC::Tex2D(
+            DXGI_FORMAT_R16G16_FLOAT, simulator.GetGridResolution(), simulator.GetGridResolution(), 1, 1);
+        primeDevice->GetDXDevice()->GetCopyableFootprints(
+            &texture, 0, 1, 0, &windTransferFootprint_, nullptr, nullptr, nullptr);
+        windTransferBytes_ = UINT64(windTransferFootprint_.Footprint.RowPitch) *
+                             windTransferFootprint_.Footprint.Height;
+        auto localTexture = std::make_unique<GResource>(
+            primeDevice, texture, L"Imported wind velocity", nullptr, D3D12_RESOURCE_STATE_COMMON);
+        auto sharedBuffer = CD3DX12_RESOURCE_DESC::Buffer(windTransferBytes_);
+        for (auto& slot : windTransferSlots_)
+        {
+            slot = std::make_unique<GCrossAdapterResource>(
+                sharedBuffer, primeDevice, secondDevice, L"Wind velocity transfer");
+        }
+        importedWindVelocity_ = std::move(localTexture);
+    }
+    BindVelocitySrv(*importedWindVelocity_, singleExpandDescriptors_);
+}
+
+void CrossAdapterGrassEmitter::ExportWindField(const std::shared_ptr<GCommandList>& cmdList,
+                                               UINT slot, Timestamp timestamp, void* timing)
+{
+    timestamp(timing, *cmdList, SimulationBegin);
+    SimulateWind(cmdList, windFluid);
+    timestamp(timing, *cmdList, SimulationEnd);
+
+    timestamp(timing, *cmdList, ExportBegin);
+    const auto velocity = windFluid.GetVelocityResource();
+    const auto& shared = windTransferSlots_.at(slot)->GetSharedResource();
+    cmdList->TransitionBarrier(velocity, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cmdList->TransitionBarrier(shared, D3D12_RESOURCE_STATE_COPY_DEST);
+    cmdList->FlushResourceBarriers();
+    const CD3DX12_TEXTURE_COPY_LOCATION source(velocity.Get(), 0);
+    const CD3DX12_TEXTURE_COPY_LOCATION target(shared.GetD3D12Resource().Get(), windTransferFootprint_);
+    cmdList->GetGraphicsCommandList()->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);
+    cmdList->TransitionBarrier(shared, D3D12_RESOURCE_STATE_COMMON, 0, true);
+    timestamp(timing, *cmdList, ExportEnd);
+}
+
+void CrossAdapterGrassEmitter::ImportWindField(const std::shared_ptr<GCommandList>& cmdList, UINT slot)
+{
+    const auto& shared = windTransferSlots_.at(slot)->GetPrimeResource();
+    cmdList->TransitionBarrier(shared, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cmdList->TransitionBarrier(*importedWindVelocity_, D3D12_RESOURCE_STATE_COPY_DEST);
+    cmdList->FlushResourceBarriers();
+    const CD3DX12_TEXTURE_COPY_LOCATION source(shared.GetD3D12Resource().Get(), windTransferFootprint_);
+    const CD3DX12_TEXTURE_COPY_LOCATION target(importedWindVelocity_->GetD3D12Resource().Get(), 0);
+    cmdList->GetGraphicsCommandList()->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);
+    cmdList->TransitionBarrier(shared, D3D12_RESOURCE_STATE_COMMON);
+    cmdList->TransitionBarrier(*importedWindVelocity_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    cmdList->FlushResourceBarriers();
+}
+
+UINT64 CrossAdapterGrassEmitter::TransferPayloadBytes() const
+{
+    if (renderPath_ == RenderPath::MultiWindField)
+        return UINT64(windTransferFootprint_.Footprint.Width) * windTransferFootprint_.Footprint.Height * 4;
+    return TransferCopyBytes();
+}
+
+UINT64 CrossAdapterGrassEmitter::TransferCopyBytes() const
+{
+    if (renderPath_ == RenderPath::MultiWindField)
+        return windTransferBytes_;
+    if (renderPath_ == RenderPath::MultiExpanded)
+        return expandedVertexBuffer->GetD3D12ResourceDesc().Width +
+               visibleVertexCountBuffer->GetD3D12ResourceDesc().Width;
+    return 0;
+}
+
 void CrossAdapterGrassEmitter::DrawPass(const std::shared_ptr<GCommandList>& cmdList, bool normals)
 {
     const bool drawMultiExpanded =
         renderPath_ == RenderPath::MultiExpanded && sharedComputeResourcesInitialized_;
     const bool drawSingleExpanded =
-        renderPath_ == RenderPath::SingleExpanded && singleExpandResourcesInitialized_;
-    if (drawMultiExpanded && !drawPrepared_)
+        (renderPath_ == RenderPath::SingleExpanded || renderPath_ == RenderPath::MultiWindField) &&
+        singleExpandResourcesInitialized_;
+    if (drawMultiExpanded && !drawPrepared_ && !expandedGrassImported_)
     {
         if (!sharedOutputReady_)
             return;
@@ -892,10 +1037,72 @@ void CrossAdapterGrassEmitter::DrawPass(const std::shared_ptr<GCommandList>& cmd
     drawPrepared_ = normals;
 }
 
-void CrossAdapterGrassEmitter::Dispatch(const std::shared_ptr<GCommandList>& cmdList)
+bool CrossAdapterGrassEmitter::SimulateWind(const std::shared_ptr<GCommandList>& cmdList,
+                                                        PEPEngine::Graphics::WindFluidSimulator& simulator)
+{
+    using PEPEngine::Graphics::WindFluidGpuCB;
+
+    const bool gpuFluidLive =
+        simulator.IsInitialized() && (emitterData.WindFluidEnable >= 0.5f);
+
+    if (gameObject)
+    {
+        cullData.World = gameObject->GetTransform()->GetWorldMatrix().Transpose();
+    }
+    UpdateWindFieldWorldParams(
+        emitterData,
+        cullData,
+        static_cast<float>(std::max(simulator.GetGridResolution(), 1u)));
+
+    if (!lod0DebugGradientEnable_)
+    {
+        emitterData.WindFluidObstacleA =
+            Vector4(windFluidWallA_.x, windFluidWallA_.y, windFluidWallA_.z, 0.0f);
+        emitterData.WindFluidObstacleB =
+            Vector4(windFluidWallB_.x, grassObstacleWakeLean_, windFluidWallB_.z, 0.0f);
+    }
+    else
+    {
+        ApplyLod0DebugGradientToEmitterData();
+    }
+
+    WindFluidGpuCB wf{};
+    wf.WindOriginCount = emitterData.WindOriginCount;
+    wf.InjectStrength = gpuFluidLive ? windFluidInjectStrength_ : 0.0f;
+    wf.VorticityEps = gpuFluidLive ? windFluidVorticityEps_ : 0.0f;
+    wf.Dissipation = gpuFluidLive ? windFluidDissipation_ : 0.985f;
+    wf.Dt = windFluidDt_;
+    wf.WindMapFalloff = emitterData.WindMapFalloff;
+    wf.JacobiIterations = windFluidJacobiIterations_;
+    wf.FieldCenterHalf =
+        Vector4(emitterData.WindFieldWorldParams.x, emitterData.WindFieldWorldParams.y,
+                emitterData.WindFieldWorldParams.z, emitterData.WindFieldWorldParams.z);
+    wf.CellWorldSize =
+        (emitterData.WindFieldWorldParams.z > 1e-5f ? (emitterData.WindFieldWorldParams.z * 2.f /
+                                                         static_cast<float>(simulator.GetGridResolution()))
+                                                     : emitterData.WorldSize / static_cast<float>(simulator.GetGridResolution()));
+    wf.ObstacleWallA = windFluidWallA_;
+    wf.ObstacleWallB = windFluidWallB_;
+    for (uint32_t i = 0; i < GrassEmitterData::MaxWindOrigins; ++i)
+    {
+        wf.WindOriginData[i] = emitterData.WindOriginData[i];
+        wf.WindDirectionData[i] = emitterData.WindDirectionData[i];
+    }
+    wf.ClickImpulseU = windFluidClickU_;
+    wf.ClickImpulseV = windFluidClickV_;
+    wf.ClickImpulseStrength = windFluidClickStrength_;
+    wf.ClickImpulseRadiusSq = windFluidClickRadiusSq_;
+
+    simulator.Simulate(cmdList, wf);
+    return gpuFluidLive;
+}
+
+void CrossAdapterGrassEmitter::Dispatch(const std::shared_ptr<GCommandList>& cmdList,
+                                        Timestamp timestamp, void* timing)
 {
     const bool multiExpanded = renderPath_ == RenderPath::MultiExpanded;
-    const bool singleExpanded = renderPath_ == RenderPath::SingleExpanded;
+    const bool windField = renderPath_ == RenderPath::MultiWindField;
+    const bool singleExpanded = renderPath_ == RenderPath::SingleExpanded || windField;
 
     if (multiExpanded)
         EnsureSharedComputeResourcesInitialized();
@@ -904,7 +1111,8 @@ void CrossAdapterGrassEmitter::Dispatch(const std::shared_ptr<GCommandList>& cmd
 
     if (dirtyActivated == Enable)
     {
-        if (needRegenerate && sharedComputeResourcesInitialized_ && crossAdapterGrassBuffer && grassBuffer)
+        if (!transferBenchmark_ && needRegenerate && sharedComputeResourcesInitialized_ &&
+            crossAdapterGrassBuffer && grassBuffer)
         {
             cmdList->CopyResource(grassBuffer->GetD3D12Resource(),
                 crossAdapterGrassBuffer->GetSharedResource().GetD3D12Resource());
@@ -923,11 +1131,9 @@ void CrossAdapterGrassEmitter::Dispatch(const std::shared_ptr<GCommandList>& cmd
         return;
 
     {
-        using PEPEngine::Graphics::WindFluidGpuCB;
-
         if (multiExpanded)
             EnsureWindFluidGpuInitialized();
-        else
+        else if (!windField)
             EnsureSingleWindFluidGpuInitialized();
 
         auto& activeWindFluid = multiExpanded ? windFluid : singleWindFluid_;
@@ -964,62 +1170,19 @@ void CrossAdapterGrassEmitter::Dispatch(const std::shared_ptr<GCommandList>& cmd
         const auto& constantBuffer = activeEmitterCb;
         const auto& cullBuffer = activeCullCb;
 
-        const bool gpuFluidLive =
-            activeWindFluid.IsInitialized() && (emitterData.WindFluidEnable >= 0.5f);
-
-        if (gameObject)
+        bool gpuFluidLive = windField;
+        if (!windField)
         {
-            cullData.World = gameObject->GetTransform()->GetWorldMatrix().Transpose();
+            if (timestamp)
+                timestamp(timing, *cmdList, SimulationBegin);
+            gpuFluidLive = SimulateWind(cmdList, activeWindFluid);
+            if (timestamp)
+                timestamp(timing, *cmdList, SimulationEnd);
+            if (multiExpanded)
+                EnsureExpandWindVelocitySrv();
+            else
+                EnsureSingleExpandWindVelocitySrv();
         }
-        UpdateWindFieldWorldParams(
-            emitterData,
-            cullData,
-            static_cast<float>(std::max(activeWindFluid.GetGridResolution(), 1u)));
-
-        if (!lod0DebugGradientEnable_)
-        {
-            emitterData.WindFluidObstacleA =
-                Vector4(windFluidWallA_.x, windFluidWallA_.y, windFluidWallA_.z, 0.0f);
-            emitterData.WindFluidObstacleB =
-                Vector4(windFluidWallB_.x, grassObstacleWakeLean_, windFluidWallB_.z, 0.0f);
-        }
-        else
-        {
-            ApplyLod0DebugGradientToEmitterData();
-        }
-
-        WindFluidGpuCB wf{};
-        wf.WindOriginCount = emitterData.WindOriginCount;
-        wf.InjectStrength = gpuFluidLive ? windFluidInjectStrength_ : 0.0f;
-        wf.VorticityEps = gpuFluidLive ? windFluidVorticityEps_ : 0.0f;
-        wf.Dissipation = gpuFluidLive ? windFluidDissipation_ : 0.985f;
-        wf.Dt = windFluidDt_;
-        wf.WindMapFalloff = emitterData.WindMapFalloff;
-        wf.JacobiIterations = windFluidJacobiIterations_;
-        wf.FieldCenterHalf =
-            Vector4(emitterData.WindFieldWorldParams.x, emitterData.WindFieldWorldParams.y,
-                    emitterData.WindFieldWorldParams.z, emitterData.WindFieldWorldParams.z);
-        wf.CellWorldSize =
-            (emitterData.WindFieldWorldParams.z > 1e-5f ? (emitterData.WindFieldWorldParams.z * 2.f /
-                                                             static_cast<float>(activeWindFluid.GetGridResolution()))
-                                                         : emitterData.WorldSize / static_cast<float>(activeWindFluid.GetGridResolution()));
-        wf.ObstacleWallA = windFluidWallA_;
-        wf.ObstacleWallB = windFluidWallB_;
-        for (uint32_t i = 0; i < GrassEmitterData::MaxWindOrigins; ++i)
-        {
-            wf.WindOriginData[i] = emitterData.WindOriginData[i];
-            wf.WindDirectionData[i] = emitterData.WindDirectionData[i];
-        }
-        wf.ClickImpulseU = windFluidClickU_;
-        wf.ClickImpulseV = windFluidClickV_;
-        wf.ClickImpulseStrength = windFluidClickStrength_;
-        wf.ClickImpulseRadiusSq = windFluidClickRadiusSq_;
-
-        activeWindFluid.Simulate(cmdList, wf);
-        if (multiExpanded)
-            EnsureExpandWindVelocitySrv();
-        else
-            EnsureSingleExpandWindVelocitySrv();
 
         GrassEmitterData grassCb = emitterData;
         if (!gpuFluidLive)
@@ -1032,7 +1195,11 @@ void CrossAdapterGrassEmitter::Dispatch(const std::shared_ptr<GCommandList>& cmd
 
         uint32_t threadGroups = (emitterData.GrassCount + 63) / 64;
 
-        if (needRegenerate)
+        if (needRegenerate && transferBenchmark_)
+        {
+            activeGrassBuffer->LoadData(grassDataCPU.data(), cmdList);
+        }
+        else if (needRegenerate)
         {
             cmdList->TransitionBarrier(activeGrassBuffer->GetD3D12Resource(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             cmdList->FlushResourceBarriers();
@@ -1070,13 +1237,19 @@ void CrossAdapterGrassEmitter::Dispatch(const std::shared_ptr<GCommandList>& cmd
         cmdList->SetRootDescriptorTable(2, activeExpandDescriptors, 0);
         cmdList->SetRootDescriptorTable(3, activeExpandDescriptors, 2);
         cmdList->SetRootDescriptorTable(4, activeExpandDescriptors, 3);
+        if (timestamp)
+            timestamp(timing, *cmdList, ExpandBegin);
         cmdList->Dispatch(threadGroups, 1, 1);
 
         cmdList->UAVBarrier(activeExpandedVertexBuffer->GetD3D12Resource());
         cmdList->FlushResourceBarriers();
 
+        if (timestamp)
+            timestamp(timing, *cmdList, ExpandEnd);
         if (multiExpanded)
         {
+            if (timestamp)
+                timestamp(timing, *cmdList, ExportBegin);
             cmdList->CopyResource(crossAdapterExpandedVertexBuffer->GetSharedResource().GetD3D12Resource(),
                                   activeExpandedVertexBuffer->GetD3D12Resource());
             cmdList->CopyResource(crossAdapterVisibleVertexCountBuffer->GetSharedResource().GetD3D12Resource(),
@@ -1086,6 +1259,8 @@ void CrossAdapterGrassEmitter::Dispatch(const std::shared_ptr<GCommandList>& cmd
             cmdList->TransitionBarrier(crossAdapterVisibleVertexCountBuffer->GetSharedResource().GetD3D12Resource(),
                                        D3D12_RESOURCE_STATE_COMMON);
             cmdList->FlushResourceBarriers();
+            if (timestamp)
+                timestamp(timing, *cmdList, ExportEnd);
         }
 
         needRegenerate = false;
