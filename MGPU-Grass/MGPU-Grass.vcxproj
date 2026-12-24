@@ -200,6 +200,7 @@
     <ClInclude Include="CrossAdapterGrassEmitter.h" />
     <ClInclude Include="GrassEmitter.h" />
     <ClInclude Include="GrassSorter.h" />
+    <ClInclude Include="GrassTransferWorkbook.h" />
     <ClInclude Include="HybridGrassApp.h" />
   </ItemGroup>
   <ItemGroup>

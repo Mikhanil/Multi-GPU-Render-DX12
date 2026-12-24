@@ -1,6 +1,7 @@
 #include "HybridGrassApp.h"
 
 #include "GCommandQueue.h"
+#include "GrassTransferWorkbook.h"
 #include "Transform.h"
 #include "Window.h"
 
@@ -129,16 +130,10 @@ void HybridGrassApp::EnableGrassTransferBenchmark(bool smoke, bool timeline)
         transferWarmup = 4;
         transferSamples = 24;
     }
-    constexpr Path orders[][3] = {
-        {Path::SingleExpanded, Path::MultiExpanded, Path::MultiWindField},
-        {Path::MultiExpanded, Path::MultiWindField, Path::SingleExpanded},
-        {Path::MultiWindField, Path::SingleExpanded, Path::MultiExpanded},
-        {Path::SingleExpanded, Path::MultiWindField, Path::MultiExpanded},
-        {Path::MultiWindField, Path::MultiExpanded, Path::SingleExpanded},
-    };
+    constexpr Path paths[] = {Path::SingleExpanded, Path::MultiWindField};
     if (timeline)
     {
-        for (const Path path : orders[0])
+        for (const Path path : paths)
             transferCases.push_back({3, 1, 1, path});
         return;
     }
@@ -148,12 +143,11 @@ void HybridGrassApp::EnableGrassTransferBenchmark(bool smoke, bool timeline)
         {
             transferCases.push_back({scenario, ssaa, 1, Path::SingleExpanded, TransferCase::ImageReference});
             transferCases.push_back({scenario, ssaa, 2, Path::SingleExpanded, TransferCase::ImageRepeat});
-            transferCases.push_back({scenario, ssaa, 1, Path::MultiExpanded, TransferCase::ImageCompare});
             transferCases.push_back({scenario, ssaa, 1, Path::MultiWindField, TransferCase::ImageCompare});
             for (UINT repetition = 0; repetition < (smoke ? 1u : 5u); ++repetition)
             {
-                for (const Path path : orders[repetition])
-                    transferCases.push_back({scenario, ssaa, repetition + 1, path});
+                transferCases.push_back({scenario, ssaa, repetition + 1, paths[repetition % 2]});
+                transferCases.push_back({scenario, ssaa, repetition + 1, paths[1 - repetition % 2]});
             }
         }
     }
@@ -177,29 +171,16 @@ void HybridGrassApp::PrepareTransferStage()
 
     if (transferResultPath.empty())
     {
-        transferResultPath = L"grass-transfer-" + std::to_wstring(GetCurrentProcessId()) + L".csv";
-        std::wofstream file{std::filesystem::path(transferResultPath)};
-        if (!file)
-            throw std::runtime_error("Cannot create the grass transfer CSV.");
-        file << L"scenario;mode;ssaa;repetition;status;step_id;field_step_id;geometry_step_id;"
-                L"present_hresult;present_interval_ms;submit_to_present_ms;simulation_ms;expand_ms;"
-                L"export_ms;import_ms;wait_ms;render_ms;copies_per_leg;payload_bytes_per_leg;"
-                L"copy_bytes_per_leg;copy_bytes_per_second;unique_updates_per_second;"
-                L"gpu1;gpu2;width;height\n";
+        if (MainWindow->GetClientWidth() <= 0 || MainWindow->GetClientHeight() <= 0)
+            throw std::runtime_error("The grass transfer benchmark requires a nonzero client area.");
         transferWidth = MainWindow->GetClientWidth();
         transferHeight = MainWindow->GetClientHeight();
-        if (!transferTimeline)
-        {
-            const auto verificationPath = std::filesystem::path(transferResultPath).replace_extension(L".images.csv");
-            std::wofstream verification{verificationPath};
-            if (!verification)
-                throw std::runtime_error("Cannot create the image verification CSV.");
-            verification << L"scenario;ssaa;mode;pass;step_id;status;visible;lod0;lod1;lod2;"
-                            L"lod_mismatches;sort_mismatches;rgb_rmse;rgb_rmse_limit\n";
-        }
+        transferResultPath = BenchmarkAdapterPairName() + L"-grass-transfer-" +
+            std::to_wstring(GetCurrentProcessId()) + L".xlsx";
     }
     if (stage.path != Path::SingleExpanded && !CrossAdapterFencesCreated)
     {
+        transferBenchmarkFailed = true;
         WriteTransferStage(L"unavailable");
         ++transferCaseIndex;
         return;
@@ -230,6 +211,7 @@ void HybridGrassApp::PrepareTransferStage()
         if (stage.path == Path::SingleExpanded || error.ErrorCode == DXGI_ERROR_DEVICE_REMOVED)
             throw;
         logQueue.Push(L"\n" + error.ToString());
+        transferBenchmarkFailed = true;
         WriteTransferStage(L"unavailable");
         ++transferCaseIndex;
         return;
@@ -344,8 +326,7 @@ void HybridGrassApp::RecordTransferFrame(HRESULT result)
             transferSecondaryCompute.Calibrate(secondDevice->GetCommandQueue(GQueueType::Compute));
         transferGraphics.Calibrate(primeDevice->GetCommandQueue(GQueueType::Graphics));
     }
-    if (!verification || !valid)
-        WriteTransferStage(valid ? L"ok" : L"invalid");
+    WriteTransferStage(valid ? L"ok" : L"invalid");
     ++transferCaseIndex;
     transferStageReady = false;
     if (!valid)
@@ -480,16 +461,9 @@ void HybridGrassApp::CheckTransferImage()
         }
         status = reference.repeatPassed && sameGeometry && rmse <= reference.rmseLimit ? L"pass" : L"fail";
     }
-    const auto path = std::filesystem::path(transferResultPath).replace_extension(L".images.csv");
-    std::wofstream file{path, std::ios::app};
-    if (!file)
-        throw std::runtime_error("Cannot write the image verification CSV.");
-    file.imbue(std::locale::classic());
-    file << std::fixed << std::setprecision(6)
-         << perfScenarios[stage.scenario].name << L';' << stage.ssaa << L';' << ModeName(stage.path)
-         << L';' << stage.repetition << L';' << transferStep << L';' << status << L';' << visible
-         << L';' << lodCounts[0] << L';' << lodCounts[1] << L';' << lodCounts[2] << L';' << lodMismatches
-         << L';' << sortMismatches << L';' << rmse << L';' << reference.rmseLimit << L'\n';
+    transferImageChecks.push_back({transferCaseIndex, transferStep, status, visible,
+                                   {lodCounts[0], lodCounts[1], lodCounts[2]}, lodMismatches,
+                                   sortMismatches, rmse, reference.rmseLimit});
 }
 
 void HybridGrassApp::WriteTransferTimeline(const std::vector<UINT64>& primary,
@@ -549,47 +523,22 @@ void HybridGrassApp::WriteTransferTimeline(const std::vector<UINT64>& primary,
 void HybridGrassApp::WriteTransferStage(const wchar_t* status)
 {
     auto& stage = transferCases[transferCaseIndex];
-    if (stage.purpose != TransferCase::Measurement)
+    stage.status = status;
+    if (std::wstring_view(status) != L"ok" && !transferFrames.empty())
     {
-        const auto path = std::filesystem::path(transferResultPath).replace_extension(L".images.csv");
-        std::wofstream verification{path, std::ios::app};
-        verification << perfScenarios[stage.scenario].name << L';' << stage.ssaa << L';'
-                     << ModeName(stage.path) << L';' << stage.repetition << L";;" << status << L";;;;;;;;\n";
-        return;
+        const auto& frame = transferFrames.back();
+        logQueue.Push(L"\nGrass transfer invalid: " + std::wstring(ModeName(stage.path)) +
+            L", step " + std::to_wstring(transferStep - 1) +
+            L", Present HRESULT " + std::to_wstring(frame.result) +
+            L", field step " + std::to_wstring(frame.fieldStep) +
+            L", geometry step " + std::to_wstring(frame.geometryStep) +
+            L", client size " + std::to_wstring(MainWindow->GetClientWidth()) +
+            L" x " + std::to_wstring(MainWindow->GetClientHeight()));
     }
-    std::wofstream file{std::filesystem::path(transferResultPath), std::ios::app};
-    if (!file)
-        throw std::runtime_error("Cannot write the grass transfer CSV.");
-    file.imbue(std::locale::classic());
-    file << std::fixed << std::setprecision(6);
-    const auto prefix = [&]
-    {
-        file << perfScenarios[stage.scenario].name << L';' << ModeName(stage.path) << L';'
-             << stage.ssaa << L';' << stage.repetition << L';' << status;
-    };
-    const auto suffix = [&]
-    {
-        file << L';' << primeDevice->GetName() << L';' << secondDevice->GetName()
-             << L';' << transferWidth << L';' << transferHeight << L'\n';
-    };
-    if (std::wstring_view(status) != L"ok")
-    {
-        prefix();
-        if (transferFrames.empty())
-            file << L";;;;";
-        else
-        {
-            const auto& frame = transferFrames.back();
-            file << L';' << transferStep - 1 << L';' << frame.fieldStep << L';' << frame.geometryStep
-                 << L';' << frame.result;
-        }
-        for (int i = 0; i < 13; ++i)
-            file << L';';
-        suffix();
+    if (stage.purpose != TransferCase::Measurement || std::wstring_view(status) != L"ok")
         return;
-    }
-    const bool cross = stage.path != Path::SingleExpanded;
-    const bool fieldOnly = stage.path == Path::MultiWindField;
+
+    const bool cross = stage.path == Path::MultiWindField;
     const auto primary = transferPrimaryCompute.Read(transferSamples);
     const auto secondary = cross ? transferSecondaryCompute.Read(transferSamples) : std::vector<UINT64>{};
     const auto graphics = transferGraphics.Read(transferSamples);
@@ -618,77 +567,211 @@ void HybridGrassApp::WriteTransferStage(const wchar_t* status)
         const auto& frame = transferFrames[step];
         const double interval = Milliseconds(transferFrames[step + 1].presented - frame.presented);
         const double latency = Milliseconds(frame.presented - frame.submitted);
-        prefix();
-        file << L';' << step << L';' << frame.fieldStep << L';' << frame.geometryStep << L';' << frame.result
-             << L';' << interval << L';' << latency << L';' << computeTime(cross, sample, T::SimulationBegin)
-             << L';' << computeTime(cross && !fieldOnly, sample, T::ExpandBegin)
-             << L';' << (cross ? computeTime(true, sample, T::ExportBegin) : 0)
-             << L';' << (fieldOnly ? computeTime(false, sample, T::ImportBegin) :
-                         cross ? graphicsTime(sample, T::ImportBegin) : 0)
-             << L';' << (fieldOnly ? computeTime(false, sample, T::WaitBegin) :
-                         cross ? graphicsTime(sample, T::WaitBegin) : 0)
-             << L';' << graphicsTime(sample, T::RenderBegin)
-             << L';' << (fieldOnly ? 1 : cross ? 2 : 0)
-             << L';' << payload << L';' << copyBytes << L';' << 1000.0 * copyBytes / interval
-             << L';' << 1000.0 / interval;
-        suffix();
+        stage.metrics.push_back({interval, latency, computeTime(cross, sample, T::SimulationBegin),
+            computeTime(false, sample, T::ExpandBegin), cross ? computeTime(true, sample, T::ExportBegin) : 0,
+            cross ? computeTime(false, sample, T::ImportBegin) : 0,
+            cross ? computeTime(false, sample, T::WaitBegin) : 0,
+            graphicsTime(sample, T::RenderBegin), payload, copyBytes});
     }
     stage.measuredSeconds = std::chrono::duration<double>(
         transferFrames.back().presented - transferFrames[transferWarmup].presented).count();
 }
 
-void HybridGrassApp::WriteTransferFpsSummary() const
+void HybridGrassApp::WriteTransferWorkbook() const
 {
-    struct FpsSamples
+    using GrassTransferWorkbook::Sheet;
+    struct RunPair
     {
-        UINT runs = 0;
-        double seconds = 0.0;
+        const TransferCase* single = nullptr;
+        const TransferCase* wind = nullptr;
     };
-    using ScenarioSamples = std::array<FpsSamples, static_cast<size_t>(Path::Count)>;
-    std::map<std::pair<UINT, int>, ScenarioSamples> byScenario;
+    using Runs = std::map<UINT, RunPair>;
+    std::map<std::pair<UINT, int>, Runs> scenarios;
     for (const auto& stage : transferCases)
     {
-        if (stage.purpose != TransferCase::Measurement || stage.measuredSeconds <= 0.0)
+        if (stage.purpose != TransferCase::Measurement)
             continue;
-        auto& samples = byScenario[{stage.ssaa, stage.scenario}][static_cast<size_t>(stage.path)];
-        ++samples.runs;
-        samples.seconds += stage.measuredSeconds;
+        auto& pair = scenarios[{stage.ssaa, stage.scenario}][stage.repetition];
+        (stage.path == Path::SingleExpanded ? pair.single : pair.wind) = &stage;
     }
 
-    const auto output = std::filesystem::path(transferResultPath).replace_extension(L".fps.csv");
-    std::wofstream file{output};
-    if (!file)
-        throw std::runtime_error("Cannot write the grass transfer FPS summary.");
-    file.imbue(std::locale::classic());
-    file << L"Scenario;SSAA;Single-GPU Avg FPS;Multi-GPU (vertices) Avg FPS;"
-            L"Multi-GPU (vertices) vs Single-GPU [%];Multi-GPU (wind field) Avg FPS;"
-            L"Multi-GPU (wind field) vs Single-GPU [%];Single-GPU runs;Multi-GPU (vertices) runs;"
-            L"Multi-GPU (wind field) runs\n";
-    file << std::fixed << std::setprecision(2);
-    const auto average = [this](const FpsSamples& samples)
+    Sheet summary(18);
+    Sheet frames(26);
+    const auto headings = [](Sheet& sheet, std::initializer_list<const wchar_t*> labels)
     {
-        return samples.runs > 0 ? double(transferSamples) * samples.runs / samples.seconds : 0.0;
+        sheet.BeginRow();
+        for (const auto* label : labels)
+            sheet.Text(label, true);
+        sheet.EndRow();
     };
-    for (const auto& [key, samples] : byScenario)
+    headings(summary, {L"Scenario", L"SSAA", L"Single GPU FPS", L"Multi GPU wind FPS",
+        L"FPS change (%)", L"Paired runs", L"Planned pairs", L"Single GPU completed", L"Multi GPU completed",
+        L"Grass count", L"LOD0 distance", L"LOD1 distance", L"LOD0 blades", L"LOD1 blades",
+        L"Wind influence", L"Single GPU time (s)", L"Multi GPU time (s)", L"Image checks"});
+    headings(frames, {L"Scenario", L"SSAA", L"Run", L"Simulation step", L"Single GPU status",
+        L"Multi GPU status", L"Single present (ms)", L"Multi present (ms)", L"Present change (ms)",
+        L"Single latency (ms)", L"Multi latency (ms)", L"Single wind (ms)", L"Multi wind (ms)",
+        L"Single expand (ms)", L"Multi expand (ms)", L"Single render (ms)", L"Multi render (ms)",
+        L"Multi export (ms)", L"Multi import (ms)", L"Multi wait (ms)", L"Multi payload bytes",
+        L"Multi copy bytes", L"Multi copy bytes/s", L"Single FPS", L"Multi FPS", L"FPS change (%)"});
+    for (const auto& [key, runs] : scenarios)
     {
         const auto [ssaa, scenario] = key;
-        const auto& single = samples[static_cast<size_t>(Path::SingleExpanded)];
-        const auto& vertices = samples[static_cast<size_t>(Path::MultiExpanded)];
-        const auto& field = samples[static_cast<size_t>(Path::MultiWindField)];
-        const double singleFps = average(single);
-        file << perfScenarios[scenario].name << L';' << ssaa << L';';
-        if (single.runs > 0)
-            file << singleFps;
-        for (const auto* multi : {&vertices, &field})
+        const auto& settings = perfScenarios[scenario];
+        unsigned singleRuns = 0, windRuns = 0, pairedRuns = 0;
+        double singleSeconds = 0, windSeconds = 0;
+        for (const auto& [repetition, pair] : runs)
         {
-            const double multiFps = average(*multi);
-            file << L';';
-            if (multi->runs > 0)
-                file << multiFps;
-            file << L';';
-            if (single.runs > 0 && multi->runs > 0)
-                file << std::showpos << 100.0 * (multiFps / singleFps - 1.0) << std::noshowpos;
+            const auto& single = *pair.single;
+            const auto& wind = *pair.wind;
+            singleRuns += single.measuredSeconds > 0;
+            windRuns += wind.measuredSeconds > 0;
+            if (single.measuredSeconds > 0 && wind.measuredSeconds > 0)
+            {
+                ++pairedRuns;
+                singleSeconds += single.measuredSeconds;
+                windSeconds += wind.measuredSeconds;
+            }
+
+            const size_t count = std::max(single.metrics.size(), wind.metrics.size());
+            const bool attempted = std::wstring_view(single.status) != L"not run" ||
+                                   std::wstring_view(wind.status) != L"not run";
+            for (size_t sample = 0; sample < std::max(count, size_t(attempted)); ++sample)
+            {
+                const auto* a = sample < single.metrics.size() ? &single.metrics[sample] : nullptr;
+                const auto* b = sample < wind.metrics.size() ? &wind.metrics[sample] : nullptr;
+                frames.BeginRow();
+                frames.Text(settings.name);
+                frames.Number(ssaa);
+                frames.Number(repetition);
+                if (a || b)
+                    frames.Number(transferWarmup + sample);
+                else
+                    frames.Blank();
+                frames.Text(single.status);
+                frames.Text(wind.status);
+                const auto write = [&](const auto* data, auto member)
+                {
+                    if (data)
+                        frames.Number(data->*member);
+                    else
+                        frames.Blank();
+                };
+                const auto compare = [&](auto member)
+                {
+                    write(a, member);
+                    write(b, member);
+                };
+                compare(&TransferFrameMetrics::presentIntervalMs);
+                if (a && b)
+                    frames.Number(b->presentIntervalMs - a->presentIntervalMs);
+                else
+                    frames.Blank();
+                compare(&TransferFrameMetrics::submitToPresentMs);
+                compare(&TransferFrameMetrics::simulationMs);
+                compare(&TransferFrameMetrics::expandMs);
+                compare(&TransferFrameMetrics::renderMs);
+                write(b, &TransferFrameMetrics::exportMs);
+                write(b, &TransferFrameMetrics::importMs);
+                write(b, &TransferFrameMetrics::waitMs);
+                write(b, &TransferFrameMetrics::payloadBytes);
+                write(b, &TransferFrameMetrics::copyBytes);
+                if (b && b->presentIntervalMs > 0)
+                    frames.Number(1000.0 * b->copyBytes / b->presentIntervalMs);
+                else
+                    frames.Blank();
+                if (a && a->presentIntervalMs > 0)
+                    frames.Number(1000.0 / a->presentIntervalMs);
+                else
+                    frames.Blank();
+                if (b && b->presentIntervalMs > 0)
+                    frames.Number(1000.0 / b->presentIntervalMs);
+                else
+                    frames.Blank();
+                if (a && b && a->presentIntervalMs > 0 && b->presentIntervalMs > 0)
+                    frames.Number(100.0 * (a->presentIntervalMs / b->presentIntervalMs - 1.0));
+                frames.EndRow();
+            }
         }
-        file << L';' << single.runs << L';' << vertices.runs << L';' << field.runs << L'\n';
+
+        summary.BeginRow();
+        summary.Text(settings.name);
+        summary.Number(ssaa);
+        if (pairedRuns)
+        {
+            summary.Number(double(transferSamples) * pairedRuns / singleSeconds);
+            summary.Number(double(transferSamples) * pairedRuns / windSeconds);
+            summary.Number(100.0 * (singleSeconds / windSeconds - 1.0));
+        }
+        else
+        {
+            summary.Blank();
+            summary.Blank();
+            summary.Blank();
+        }
+        summary.Number(pairedRuns);
+        summary.Number(runs.size());
+        summary.Number(singleRuns);
+        summary.Number(windRuns);
+        summary.Number(settings.grassCount);
+        summary.Number(settings.lod0Distance);
+        summary.Number(settings.lod1Distance);
+        summary.Number(settings.lod0BladeCount);
+        summary.Number(settings.lod1BladeCount);
+        summary.Number(settings.fieldInfluenceScale);
+        summary.Number(singleSeconds);
+        summary.Number(windSeconds);
+        unsigned passedChecks = 0;
+        bool failedCheck = false;
+        for (const auto& check : transferImageChecks)
+        {
+            const auto& stage = transferCases[check.caseIndex];
+            if (stage.ssaa != ssaa || stage.scenario != scenario || stage.purpose == TransferCase::ImageReference)
+                continue;
+            passedChecks += std::wstring_view(check.status) == L"pass";
+            failedCheck |= std::wstring_view(check.status) == L"fail";
+        }
+        summary.Text(transferTimeline ? L"not scheduled" : failedCheck ? L"fail" : passedChecks == 4 ? L"pass" : L"incomplete");
+        summary.EndRow();
     }
+
+    summary.BeginRow();
+    summary.EndRow();
+    headings(summary, {L"Render / Single GPU", primeDevice->GetName().c_str()});
+    headings(summary, {L"Multi GPU wind adapter", secondDevice->GetName().c_str()});
+    headings(summary, {L"Width", L"Height", L"Warm-up frames", L"Samples per run"});
+    summary.BeginRow();
+    summary.Number(transferWidth);
+    summary.Number(transferHeight);
+    summary.Number(transferWarmup);
+    summary.Number(transferSamples);
+    summary.EndRow();
+    if (!transferTimeline)
+    {
+        summary.BeginRow();
+        summary.EndRow();
+        headings(summary, {L"Image check scenario", L"SSAA", L"Mode", L"Check", L"Simulation step", L"Status",
+            L"Visible", L"LOD0", L"LOD1", L"LOD2", L"LOD mismatches", L"Sort mismatches", L"RGB RMSE", L"RMSE limit"});
+        for (const auto& check : transferImageChecks)
+        {
+            const auto& stage = transferCases[check.caseIndex];
+            summary.BeginRow();
+            summary.Text(perfScenarios[stage.scenario].name);
+            summary.Number(stage.ssaa);
+            summary.Text(ModeName(stage.path));
+            summary.Text(stage.purpose == TransferCase::ImageReference ? L"Reference" :
+                         stage.purpose == TransferCase::ImageRepeat ? L"Single repeat" : L"Multi comparison");
+            summary.Number(check.step);
+            summary.Text(check.status);
+            summary.Number(check.visible);
+            for (const auto count : check.lodCounts)
+                summary.Number(count);
+            summary.Number(check.lodMismatches);
+            summary.Number(check.sortMismatches);
+            summary.Number(check.rmse);
+            summary.Number(check.rmseLimit);
+            summary.EndRow();
+        }
+    }
+    GrassTransferWorkbook::Save(transferResultPath.c_str(), summary.Finish(false), frames.Finish(true));
 }

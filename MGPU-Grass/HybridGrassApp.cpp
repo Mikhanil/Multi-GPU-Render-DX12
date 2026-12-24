@@ -1907,7 +1907,7 @@ void HybridGrassApp::CalculateFrameStats()
 #endif
 }
 
-std::wstring HybridGrassApp::PerformanceResultPath() const
+std::wstring HybridGrassApp::BenchmarkAdapterPairName() const
 {
     std::wstring name = primeDevice->GetName();
     if (HaveTwoHardwareAdapters)
@@ -1915,7 +1915,13 @@ std::wstring HybridGrassApp::PerformanceResultPath() const
     for (auto& ch : name)
         if (ch < 32 || std::wstring_view(L"<>:\"/\\|?*").find(ch) != std::wstring_view::npos)
             ch = L'_';
-    name += performanceSweepMode ? L"-result.csv" : L"-test-result.csv";
+    return name;
+}
+
+std::wstring HybridGrassApp::PerformanceResultPath() const
+{
+    const auto name = BenchmarkAdapterPairName() +
+        (performanceSweepMode ? L"-result.csv" : L"-test-result.csv");
     return (std::filesystem::current_path() / name).wstring();
 }
 
@@ -2095,8 +2101,8 @@ int HybridGrassApp::Run()
         }
     }
 
-    if (transferBenchmark && !transferTimeline && !transferResultPath.empty())
-        WriteTransferFpsSummary();
+    if (transferBenchmark && !transferResultPath.empty())
+        WriteTransferWorkbook();
     return transferBenchmarkFailed ? 1 : static_cast<int>(msg.wParam);
 }
 

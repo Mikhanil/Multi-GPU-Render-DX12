@@ -77,6 +77,7 @@ protected:
     void RecordPerformanceFrame(bool presented);
     void UpdatePerformanceTitle(std::chrono::seconds::rep elapsedSeconds);
     void LogWriting();
+    std::wstring BenchmarkAdapterPairName() const;
     std::wstring PerformanceResultPath() const;
     void WritePerformanceTestResults();
     void WritePerformanceSweepResult(int ssaaIndex);
@@ -168,6 +169,20 @@ protected:
         std::vector<UINT64> Read(UINT steps) const;
     };
 
+    struct TransferFrameMetrics
+    {
+        double presentIntervalMs;
+        double submitToPresentMs;
+        double simulationMs;
+        double expandMs;
+        double exportMs;
+        double importMs;
+        double waitMs;
+        double renderMs;
+        UINT64 payloadBytes;
+        UINT64 copyBytes;
+    };
+
     struct TransferCase
     {
         int scenario;
@@ -176,6 +191,8 @@ protected:
         CrossAdapterGrassEmitter::RenderPath path;
         enum { Measurement, ImageReference, ImageRepeat, ImageCompare } purpose = Measurement;
         double measuredSeconds = 0.0;
+        const wchar_t* status = L"not run";
+        std::vector<TransferFrameMetrics> metrics;
     };
 
     struct TransferFrame
@@ -203,6 +220,19 @@ protected:
     TransferQueries transferSecondaryCompute;
     TransferQueries transferGraphics;
     std::wstring transferResultPath;
+    struct TransferImageCheck
+    {
+        size_t caseIndex;
+        UINT step;
+        const wchar_t* status;
+        UINT visible;
+        std::array<UINT, 3> lodCounts;
+        size_t lodMismatches;
+        size_t sortMismatches;
+        double rmse;
+        double rmseLimit;
+    };
+    std::vector<TransferImageCheck> transferImageChecks;
     PerfClock::time_point transferFrameStart;
     UINT transferFieldStep = 0;
     UINT transferGeometryStep = 0;
@@ -234,7 +264,7 @@ protected:
     void SubmitTransferCompute();
     void RecordTransferFrame(HRESULT result);
     void WriteTransferStage(const wchar_t* status);
-    void WriteTransferFpsSummary() const;
+    void WriteTransferWorkbook() const;
     bool ShouldCaptureTransferImage() const;
     void CaptureTransferImage(const std::shared_ptr<GCommandList>& commands);
     void CheckTransferImage();
