@@ -101,7 +101,8 @@ namespace GrassTransferWorkbook
         unsigned column = 0;
     };
 
-    inline void Save(const wchar_t* path, const std::string& summary, const std::string& frames)
+    inline void Save(const wchar_t* path, const std::string& summary, const std::string& frames,
+                     const std::string& comparison)
     {
         using Microsoft::WRL::ComPtr;
         const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -148,10 +149,11 @@ namespace GrassTransferWorkbook
         };
         const auto workbook = addPart(L"/xl/workbook.xml",
             L"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
-            R"(<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Summary" sheetId="1" r:id="rId1"/><sheet name="Frames" sheetId="2" r:id="rId2"/></sheets></workbook>)");
+            R"(<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Summary" sheetId="1" r:id="rId1"/><sheet name="Frames" sheetId="2" r:id="rId2"/><sheet name="Wind vs Cull" sheetId="3" r:id="rId4"/></sheets></workbook>)");
         constexpr auto worksheetType = L"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml";
         addPart(L"/xl/worksheets/summary.xml", worksheetType, summary);
         addPart(L"/xl/worksheets/frames.xml", worksheetType, frames);
+        addPart(L"/xl/worksheets/wind-cull.xml", worksheetType, comparison);
         addPart(L"/xl/styles.xml", L"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml",
             R"(<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">)"
             R"(<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts>)"
@@ -169,6 +171,7 @@ namespace GrassTransferWorkbook
         constexpr auto worksheetLink = L"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
         link(*workbookLinks.Get(), L"rId1", L"/xl/worksheets/summary.xml", worksheetLink);
         link(*workbookLinks.Get(), L"rId2", L"/xl/worksheets/frames.xml", worksheetLink);
+        link(*workbookLinks.Get(), L"rId4", L"/xl/worksheets/wind-cull.xml", worksheetLink);
         link(*workbookLinks.Get(), L"rId3", L"/xl/styles.xml",
              L"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles");
         ComPtr<IStream> output;

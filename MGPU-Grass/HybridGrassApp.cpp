@@ -1618,7 +1618,7 @@ void HybridGrassApp::CreateGO()
 
 void HybridGrassApp::ApplyGrassRenderPath(const GrassRenderPath requestedPath)
 {
-    if ((requestedPath == GrassRenderPath::MultiExpanded || requestedPath == GrassRenderPath::MultiWindField) &&
+    if ((requestedPath == GrassRenderPath::MultiExpanded || CrossAdapterGrassEmitter::UsesWindTransfer(requestedPath)) &&
         !CrossAdapterFencesCreated)
     {
         logQueue.Push(L"\nMulti-GPU Expand unavailable: cross-adapter fences were not created.");

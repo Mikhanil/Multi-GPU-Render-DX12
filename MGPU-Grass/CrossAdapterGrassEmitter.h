@@ -16,8 +16,14 @@ public:
         SingleExpanded,
         MultiExpanded,
         MultiWindField,
+        MultiWindFieldCull,
         Count
     };
+
+    static bool UsesWindTransfer(RenderPath path)
+    {
+        return path == RenderPath::MultiWindField || path == RenderPath::MultiWindFieldCull;
+    }
 
     CrossAdapterGrassEmitter(std::shared_ptr<GDevice> primeDevice,
         const std::shared_ptr<GDevice>& secondDevice,
@@ -35,7 +41,8 @@ public:
     {
         SimulationBegin, SimulationEnd, ExpandBegin, ExpandEnd,
         ExportBegin, ExportEnd, ImportBegin, ImportEnd,
-        WaitBegin, WaitEnd, RenderBegin, RenderEnd, TimestampCount
+        WaitBegin, WaitEnd, RenderBegin, RenderEnd,
+        ClassifyBegin, ClassifyEnd, TimestampCount
     };
     void Dispatch(const std::shared_ptr<GCommandList>& cmdList,
                   Timestamp timestamp = nullptr, void* timing = nullptr);
@@ -135,6 +142,7 @@ private:
     bool SimulateWind(const std::shared_ptr<GCommandList>& cmdList,
                       PEPEngine::Graphics::WindFluidSimulator& simulator);
     void BindVelocitySrv(GResource& texture, GDescriptor& descriptors);
+    void PrepareWindClassification();
     void ApplyLod0DebugGradientToEmitterData();
     void GenerateGrassDataCPU();
 
@@ -184,9 +192,17 @@ private:
     PEPEngine::Graphics::WindFluidSimulator singleWindFluid_{};
     std::unique_ptr<GResource> singleExpandWindVelFallback_;
     std::unique_ptr<GResource> importedWindVelocity_;
+    std::shared_ptr<ComputePSO> classifyPSO_;
+    std::shared_ptr<GRootSignature> classifyRS_;
+    std::shared_ptr<ComputePSO> classifiedExpandPSO_;
+    std::shared_ptr<GBuffer> classificationGrass_;
+    std::shared_ptr<GBuffer> classificationConstants_;
+    std::shared_ptr<GBuffer> classificationOutput_;
+    std::shared_ptr<GBuffer> importedClassification_;
     std::array<std::unique_ptr<GCrossAdapterResource>, WindTransferSlotCount> windTransferSlots_;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT windTransferFootprint_{};
     UINT64 windTransferBytes_ = 0;
+    UINT classificationBytes_ = 0;
     bool transferBenchmark_ = false;
     bool expandedGrassImported_ = false;
 

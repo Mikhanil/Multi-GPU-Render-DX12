@@ -174,6 +174,7 @@ protected:
         double presentIntervalMs;
         double submitToPresentMs;
         double simulationMs;
+        double classifyMs;
         double expandMs;
         double exportMs;
         double importMs;
@@ -255,6 +256,7 @@ protected:
     };
 
     std::array<TransferImageReference, 2> transferImageReferences;
+    std::array<TransferImageReference, 2> transferWindImageReferences;
     ComPtr<ID3D12Resource> transferImageReadback;
     ComPtr<ID3D12Resource> transferVerticesReadback;
     ComPtr<ID3D12Resource> transferSortReadback;
