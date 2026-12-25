@@ -18,6 +18,9 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <array>
+#include <chrono>
+#include <iosfwd>
+#include <optional>
 #include <string>
 #include <limits>
 #include <vector>
@@ -37,6 +40,7 @@ public:
     int Run() override;
     void EnablePerformanceTestMode(int warmupSeconds = 5, int sampleSeconds = 20);
     void EnablePerformanceSweepMode(int warmupSeconds = 5, int sampleSeconds = 15);
+    void EnableGrassTransferBenchmark(bool smoke, bool timeline);
 
 protected:
     void Update(const GameTimer& gt) override;
@@ -53,6 +57,7 @@ protected:
                                      GDescriptor* renderTextureSRVMemory, UINT renderTextureMemoryOffset,
                                      GraphicPSO& pso);
     void Draw(const GameTimer& gt) override;
+    bool SubmitGrassCompute(bool useCrossGpuPath, UINT timestampHeapIndex);
 
     void InitDevices();
     bool TryCreateCrossAdapterFences();
@@ -68,7 +73,11 @@ protected:
     void SortGO();
     void CreateGO();
     void CalculateFrameStats() override;
+    void PreparePerformanceStage();
+    void RecordPerformanceFrame(bool presented);
+    void UpdatePerformanceTitle(std::chrono::seconds::rep elapsedSeconds);
     void LogWriting();
+    std::wstring BenchmarkAdapterPairName() const;
     std::wstring PerformanceResultPath() const;
     void WritePerformanceTestResults();
     void WritePerformanceSweepResult(int ssaaIndex);
@@ -127,25 +136,157 @@ protected:
     bool performanceSweepMode = false;
     int perfWarmupSeconds = 5;
     int perfSampleSeconds = 20;
-    static constexpr int PerfRenderPathCount =
-        static_cast<int>(CrossAdapterGrassEmitter::RenderPath::Count);
+    static constexpr int PerfRenderPathCount = 3;
     static constexpr int PerfSsaaCount = 6;
     static constexpr int PerfCaseCount = PerfSsaaCount * PerfRenderPathCount;
     int perfCurrentStage = 0; // SSAA 1..6 -> scenario -> render path
-    double perfStageStartTime = -1.0;
     bool perfStageInitialized = false;
+    using PerfClock = std::chrono::steady_clock;
+    std::optional<PerfClock::time_point> perfWarmupStart;
+    std::optional<PerfClock::time_point> perfMeasurementStart;
+    PerfClock::time_point perfSampleStart;
+    uint64_t perfSampleFrames = 0;
     std::wstring perfResultPath;
+
+    struct TransferQueries
+    {
+        ComPtr<ID3D12QueryHeap> heap;
+        ComPtr<ID3D12Resource> readback;
+        UINT64 frequency = 0;
+        UINT step = 0;
+
+        struct Calibration
+        {
+            UINT64 gpu;
+            UINT64 cpu;
+        };
+        std::vector<Calibration> calibration;
+
+        void Initialize(const std::shared_ptr<GCommandQueue>& queue, UINT steps);
+        void Calibrate(const std::shared_ptr<GCommandQueue>& queue);
+        double ToCpuTicks(UINT64 timestamp, UINT64 origin) const;
+        static void Timestamp(void* context, const GCommandList& commands, UINT index);
+        std::vector<UINT64> Read(UINT steps) const;
+    };
+
+    struct TransferFrameMetrics
+    {
+        double presentIntervalMs;
+        double submitToPresentMs;
+        double simulationMs;
+        double classifyMs;
+        double expandMs;
+        double exportMs;
+        double importMs;
+        double waitMs;
+        double renderMs;
+        UINT64 payloadBytes;
+        UINT64 copyBytes;
+    };
+
+    struct TransferCase
+    {
+        int scenario;
+        UINT ssaa;
+        UINT repetition;
+        CrossAdapterGrassEmitter::RenderPath path;
+        enum { Measurement, ImageReference, ImageRepeat, ImageCompare } purpose = Measurement;
+        double measuredSeconds = 0.0;
+        const wchar_t* status = L"not run";
+        std::vector<TransferFrameMetrics> metrics;
+    };
+
+    struct TransferFrame
+    {
+        PerfClock::time_point submitted;
+        PerfClock::time_point presented;
+        HRESULT result;
+        UINT fieldStep;
+        UINT geometryStep;
+    };
+
+    bool transferBenchmark = false;
+    bool transferTimeline = false;
+    bool transferStageReady = false;
+    bool transferBenchmarkFailed = false;
+    UINT transferWarmup = 240;
+    UINT transferSamples = 1200;
+    size_t transferCaseIndex = 0;
+    UINT transferStep = 0;
+    UINT64 transferFenceSequence = 0;
+    std::array<UINT64, CrossAdapterGrassEmitter::WindTransferSlotCount> transferSlotReads{};
+    std::vector<TransferCase> transferCases;
+    std::vector<TransferFrame> transferFrames;
+    TransferQueries transferPrimaryCompute;
+    TransferQueries transferSecondaryCompute;
+    TransferQueries transferGraphics;
+    std::wstring transferResultPath;
+    struct TransferImageCheck
+    {
+        size_t caseIndex;
+        UINT step;
+        const wchar_t* status;
+        UINT visible;
+        std::array<UINT, 3> lodCounts;
+        size_t lodMismatches;
+        size_t sortMismatches;
+        double rmse;
+        double rmseLimit;
+    };
+    std::vector<TransferImageCheck> transferImageChecks;
+    PerfClock::time_point transferFrameStart;
+    UINT transferFieldStep = 0;
+    UINT transferGeometryStep = 0;
+    UINT transferWidth = 0;
+    UINT transferHeight = 0;
+    static constexpr float TransferDeltaTime = 1.0f / 60.0f;
+
+    struct TransferImage
+    {
+        std::vector<uint8_t> pixels;
+        std::vector<int8_t> lodByInstance;
+        std::vector<uint32_t> sortOrder;
+    };
+
+    struct TransferImageReference
+    {
+        TransferImage image;
+        double rmseLimit = 0;
+        bool repeatPassed = false;
+    };
+
+    std::array<TransferImageReference, 2> transferImageReferences;
+    std::array<TransferImageReference, 2> transferWindImageReferences;
+    ComPtr<ID3D12Resource> transferImageReadback;
+    ComPtr<ID3D12Resource> transferVerticesReadback;
+    ComPtr<ID3D12Resource> transferSortReadback;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT transferImageFootprint{};
+
+    void PrepareTransferStage();
+    void SubmitTransferCompute();
+    void RecordTransferFrame(HRESULT result);
+    void WriteTransferStage(const wchar_t* status);
+    void WriteTransferWorkbook() const;
+    bool ShouldCaptureTransferImage() const;
+    void CaptureTransferImage(const std::shared_ptr<GCommandList>& commands);
+    void CheckTransferImage();
+    void WriteTransferTimeline(const std::vector<UINT64>& primary,
+                               const std::vector<UINT64>& secondary,
+                               const std::vector<UINT64>& graphics) const;
 
     struct PerfAggregate
     {
         int samples = 0;
-        double fpsSum = 0.0;
+        uint64_t presentedFrames = 0;
+        double measurementSeconds = 0.0;
         double primeRenderSum = 0.0;
         double secondRenderSum = 0.0;
         double primeComputeSum = 0.0;
         double secondComputeSum = 0.0;
         double minFps = std::numeric_limits<double>::max();
         double maxFps = std::numeric_limits<double>::lowest();
+
+        void WriteCsv(std::wostream& file) const;
     };
     std::array<PerfAggregate, PerfCaseCount> perfAggregates{};
     struct PerfScenario

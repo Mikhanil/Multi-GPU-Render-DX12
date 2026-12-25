@@ -28,7 +28,7 @@ namespace PEPEngine::Graphics
         Count
     };
 
-    class GDevice : std::enable_shared_from_this<GDevice>
+    class GDevice : public std::enable_shared_from_this<GDevice>
     {
         ComPtr<ID3D12Device> device;
         ComPtr<IDXGIAdapter3> adapter;

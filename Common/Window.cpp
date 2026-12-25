@@ -171,13 +171,15 @@ namespace Common
         return currentBackBufferIndex;
     }
 
-    UINT Window::Present()
+    UINT Window::Present(HRESULT* result)
     {
         UINT syncInterval = vSync ? 1 : 0;
         UINT presentFlags = GDeviceFactory::IsTearingSupport() && !vSync ? DXGI_PRESENT_ALLOW_TEARING : 0;
         
         //ThrowIfFailed(swapChain->Present(syncInterval, presentFlags));
         HRESULT hr = swapChain->Present(syncInterval, presentFlags);
+        if (result)
+            *result = hr;
 
         if (FAILED(hr))
         {

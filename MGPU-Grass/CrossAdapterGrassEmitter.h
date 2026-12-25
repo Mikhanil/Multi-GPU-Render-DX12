@@ -5,6 +5,7 @@
 #include "GDescriptor.h"
 #include "GResource.h"
 #include "GrassEmitter.h"
+#include <array>
 
 class CrossAdapterGrassEmitter : public Renderer
 {
@@ -14,8 +15,15 @@ public:
         SingleGeometry,
         SingleExpanded,
         MultiExpanded,
+        MultiWindField,
+        MultiWindFieldCull,
         Count
     };
+
+    static bool UsesWindTransfer(RenderPath path)
+    {
+        return path == RenderPath::MultiWindField || path == RenderPath::MultiWindFieldCull;
+    }
 
     CrossAdapterGrassEmitter(std::shared_ptr<GDevice> primeDevice,
         const std::shared_ptr<GDevice>& secondDevice,
@@ -28,7 +36,32 @@ public:
     void Update() override;
     void Draw(const std::shared_ptr<GCommandList>& cmdList) override;
     void DrawNormals(const std::shared_ptr<GCommandList>& cmdList);
-    void Dispatch(const std::shared_ptr<GCommandList>& cmdList);
+    using Timestamp = void (*)(void*, const GCommandList&, UINT);
+    enum TransferTimestamp : UINT
+    {
+        SimulationBegin, SimulationEnd, ExpandBegin, ExpandEnd,
+        ExportBegin, ExportEnd, ImportBegin, ImportEnd,
+        WaitBegin, WaitEnd, RenderBegin, RenderEnd,
+        ClassifyBegin, ClassifyEnd, TimestampCount
+    };
+    void Dispatch(const std::shared_ptr<GCommandList>& cmdList,
+                  Timestamp timestamp = nullptr, void* timing = nullptr);
+    static constexpr UINT WindTransferSlotCount = 3;
+    void PrepareTransferBenchmark();
+    void ExportWindField(const std::shared_ptr<GCommandList>& cmdList, UINT slot,
+                         Timestamp timestamp, void* timing);
+    void ImportWindField(const std::shared_ptr<GCommandList>& cmdList, UINT slot);
+    void ImportExpandedGrass(const std::shared_ptr<GCommandList>& cmdList);
+    UINT64 TransferPayloadBytes() const;
+    UINT64 TransferCopyBytes() const;
+    const GBuffer& GetTransferVertices() const
+    {
+        return renderPath_ == RenderPath::MultiExpanded ? *primeExpandedVertexBuffer : *singleExpandedVertexBuffer_;
+    }
+    const GBuffer& GetTransferSortOrder() const { return expandedSorter_.GetIndices(); }
+    UINT GetTransferInstanceCount() const { return emitterData.GrassCount; }
+    static constexpr UINT GetVerticesPerInstance() { return kMaxVerticesPerBlade; }
+    void SetTime(float time) { emitterData.Time = time; }
     void MarkSharedOutputReady() { sharedOutputReady_ = true; }
 
     void SetWindStrength(float strength);
@@ -106,6 +139,10 @@ private:
     void EnsureSingleWindFluidGpuInitialized();
     void EnsureExpandWindVelocitySrv();
     void EnsureSingleExpandWindVelocitySrv();
+    bool SimulateWind(const std::shared_ptr<GCommandList>& cmdList,
+                      PEPEngine::Graphics::WindFluidSimulator& simulator);
+    void BindVelocitySrv(GResource& texture, GDescriptor& descriptors);
+    void PrepareWindClassification();
     void ApplyLod0DebugGradientToEmitterData();
     void GenerateGrassDataCPU();
 
@@ -154,6 +191,20 @@ private:
 
     PEPEngine::Graphics::WindFluidSimulator singleWindFluid_{};
     std::unique_ptr<GResource> singleExpandWindVelFallback_;
+    std::unique_ptr<GResource> importedWindVelocity_;
+    std::shared_ptr<ComputePSO> classifyPSO_;
+    std::shared_ptr<GRootSignature> classifyRS_;
+    std::shared_ptr<ComputePSO> classifiedExpandPSO_;
+    std::shared_ptr<GBuffer> classificationGrass_;
+    std::shared_ptr<GBuffer> classificationConstants_;
+    std::shared_ptr<GBuffer> classificationOutput_;
+    std::shared_ptr<GBuffer> importedClassification_;
+    std::array<std::unique_ptr<GCrossAdapterResource>, WindTransferSlotCount> windTransferSlots_;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT windTransferFootprint_{};
+    UINT64 windTransferBytes_ = 0;
+    UINT classificationBytes_ = 0;
+    bool transferBenchmark_ = false;
+    bool expandedGrassImported_ = false;
 
     GrassEmitterData emitterData = {};
     GrassCullData cullData = {};

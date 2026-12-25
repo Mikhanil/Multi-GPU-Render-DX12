@@ -54,6 +54,7 @@ namespace PEPEngine::Graphics
     public:
         void Initialize(std::weak_ptr<GDevice> deviceWeak, UINT gridResolution = 256);
         bool IsInitialized() const { return initialized_; }
+        void ResetSimulation() { needsReset_ = true; }
 
         void Simulate(const std::shared_ptr<GCommandList>& cmdList, const WindFluidGpuCB& params);
 

@@ -67,6 +67,17 @@ cbuffer GrassCullData : register(b1)
 
 RWStructuredBuffer<GrassData> GrassBuffer : register(u0);
 StructuredBuffer<GrassData> GrassInput : register(t0);
+#ifdef COMPUTE_GRASS_CLASSIFY
+cbuffer GrassClassificationData : register(b2)
+{
+    uint ClassificationGrassCount;
+}
+RWStructuredBuffer<uint> GrassClassificationOutput : register(u2);
+groupshared uint GroupClassification[64];
+#endif
+#ifdef COMPUTE_GRASS_CLASSIFIED_EXPAND
+StructuredBuffer<uint> GrassClassificationInput : register(t2);
+#endif
 #ifdef COMPUTE_GRASS_EXPAND_PASS
 Texture2D<float2> WindVelocityField : register(t1);
 SamplerState WindFluidSampler : register(s0);
@@ -414,37 +425,21 @@ void CS(uint3 groupID : SV_GroupID, uint groupIndex : SV_GroupIndex, uint3 dispa
     GrassBuffer[grassIndex] = grass;
 }
 
-#ifdef COMPUTE_GRASS_EXPAND_PASS
-[numthreads(64, 1, 1)]
-void CS_ExpandGrassToVertices(uint3 dispatchThreadID : SV_DispatchThreadID)
+#if defined(COMPUTE_GRASS_EXPAND_PASS) || defined(COMPUTE_GRASS_CLASSIFY)
+// Zero means culled. Values 1 through 3 identify LOD0 through LOD2.
+uint ClassifyGrass(float4 worldCenter)
 {
-    uint grassIndex = dispatchThreadID.x;
-    if (grassIndex >= GrassCount)
-        return;
-
-    // Fixed slots preserve instance identity for sorting after a cross-GPU copy.
-    // Clear the header before culling so invisible instances cannot reuse old geometry.
-    uint baseVertex = grassIndex * GrassVerticesPerInstance;
-    ExpandedGrassBuffer[baseVertex] = (GrassRenderVertex)0;
-    GrassData grass = GrassInput[grassIndex];
-
-    float baseWidth = QuadSize * grass.Scale * 0.5f;
-    float baseHeight = QuadSize * grass.Scale;
-    float cosR = cos(grass.Rotation);
-    float sinR = sin(grass.Rotation);
-
-    float4 worldCenter = mul(float4(grass.Position, 1.0f), World);
     float3 toEye = worldCenter.xyz - EyePos;
     if (dot(toEye, toEye) > (MaxDistance * MaxDistance))
     {
-        return;
+        return 0u;
     }
 
     // Conservative frustum culling in clip/NDC space.
     float4 clipPos = mul(worldCenter, ViewProj);
     if (clipPos.w <= 1e-5f)
     {
-        return;
+        return 0u;
     }
 
     float3 ndc = clipPos.xyz / clipPos.w;
@@ -453,13 +448,68 @@ void CS_ExpandGrassToVertices(uint3 dispatchThreadID : SV_DispatchThreadID)
         ndc.y < -1.0f - frustumMargin || ndc.y > 1.0f + frustumMargin ||
         ndc.z < -0.25f || ndc.z > 1.25f)
     {
-        return;
+        return 0u;
     }
 
     float distToEye = length(toEye);
-    bool useLod0 = distToEye <= Lod0Distance;
-    bool useLod1 = !useLod0 && distToEye <= Lod1Distance;
-    bool useLod2 = !useLod0 && !useLod1;
+    return distToEye <= Lod0Distance ? 1u : (distToEye <= Lod1Distance ? 2u : 3u);
+}
+#endif
+
+#ifdef COMPUTE_GRASS_CLASSIFY
+[numthreads(64, 1, 1)]
+void CS_ClassifyGrass(uint3 threadId : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    uint classification = 0u;
+    if (threadId.x < ClassificationGrassCount)
+    {
+        float4 worldCenter = mul(float4(GrassInput[threadId.x].Position, 1.0f), World);
+        classification = ClassifyGrass(worldCenter);
+    }
+    GroupClassification[lane] = classification;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint groupStart = threadId.x - lane;
+    uint first = lane * 16u;
+    if (lane < 4u && groupStart + first < ClassificationGrassCount)
+    {
+        uint packed = 0u;
+        [unroll]
+        for (uint i = 0u; i < 16u; ++i)
+            packed |= GroupClassification[first + i] << (2u * i);
+        GrassClassificationOutput[(groupStart + first) / 16u] = packed;
+    }
+}
+#endif
+
+#ifdef COMPUTE_GRASS_EXPAND_PASS
+[numthreads(64, 1, 1)]
+void CS_ExpandGrassToVertices(uint3 dispatchThreadID : SV_DispatchThreadID)
+{
+    uint grassIndex = dispatchThreadID.x;
+    if (grassIndex >= GrassCount)
+        return;
+
+    // Keep instance IDs stable for sorting and clear stale geometry for culled instances.
+    uint baseVertex = grassIndex * GrassVerticesPerInstance;
+    ExpandedGrassBuffer[baseVertex] = (GrassRenderVertex)0;
+    GrassData grass = GrassInput[grassIndex];
+    float4 worldCenter = mul(float4(grass.Position, 1.0f), World);
+#ifdef COMPUTE_GRASS_CLASSIFIED_EXPAND
+    uint classification = (GrassClassificationInput[grassIndex / 16u] >> (2u * (grassIndex % 16u))) & 3u;
+#else
+    uint classification = ClassifyGrass(worldCenter);
+#endif
+    if (classification == 0u)
+        return;
+    bool useLod0 = classification == 1u;
+    bool useLod1 = classification == 2u;
+    bool useLod2 = classification == 3u;
+
+    float baseWidth = QuadSize * grass.Scale * 0.5f;
+    float baseHeight = QuadSize * grass.Scale;
+    float cosR = cos(grass.Rotation);
+    float sinR = sin(grass.Rotation);
 
     // Wind: LOD0 = GPU map only; LOD1+ = analytic + optional fluid blend.
     float2 analyticFieldWind = SampleWindGradient(worldCenter.xyz, WindDirection);
